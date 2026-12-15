@@ -186,10 +186,10 @@
   /* ---------------------------------------------------------------------- *
    *  Geometry builders
    * ---------------------------------------------------------------------- */
-  function buildBoxGeometry(T, s) {
-    var geo = new T.RoundedBoxGeometry(2 * s, BLOCK_HEIGHT, 2 * s, BOX_SEGMENTS, BLOCK_BEVEL);
+  function buildBoxGeometry(T, s, H) {
+    var geo = new T.RoundedBoxGeometry(2 * s, H, 2 * s, BOX_SEGMENTS, BLOCK_BEVEL);
     // RoundedBoxGeometry is centered; move so the top surface sits at y = 0.
-    geo.translate(0, -BLOCK_HEIGHT / 2, 0);
+    geo.translate(0, -H / 2, 0);
     geo.computeBoundingBox();
     geo.computeBoundingSphere();
     geo.name = 'block-box';
@@ -198,9 +198,8 @@
 
   // Rounded-rim lathe cylinder with a barely-there barrel belly on the side
   // (catches a soft vertical highlight; no hard machined edge).
-  function buildCylinderGeometry(T, s) {
-    var H = BLOCK_HEIGHT;
-    var rb = Math.min(0.12, s * 0.45);   // rim radius
+  function buildCylinderGeometry(T, s, H) {
+    var rb = Math.min(0.12, s * 0.45, H * 0.3);   // rim radius
     var belly = 0.010;                    // subtle convex side
     var pts = [];
     var i, a, t, r, y;
@@ -234,11 +233,11 @@
     return geo;
   }
 
-  function getBlockGeo(store, T, shape, s) {
-    var key = shape + ':' + s.toFixed(3);
+  function getBlockGeo(store, T, shape, s, H) {
+    var key = shape + ':' + s.toFixed(3) + ':' + H.toFixed(2);
     var geo = store.geos.get(key);
     if (geo) return geo;
-    geo = shape === 'cylinder' ? buildCylinderGeometry(T, s) : buildBoxGeometry(T, s);
+    geo = shape === 'cylinder' ? buildCylinderGeometry(T, s, H) : buildBoxGeometry(T, s, H);
     store.geos.set(key, geo);
     return geo;
   }
@@ -490,29 +489,30 @@
 
   /* ---- pawn materials --------------------------------------------------- */
   function getPawnMat(store, T) {
-    var id = 'pawn-lacquer';
+    var id = 'pawn-porcelain';
     var mat = store.mats.get(id);
     if (mat) return mat;
-    // Obsidian / dark lacquer: deep warm-black base, sharp clearcoat, satin
-    // micro-roughness so the highlight rolls instead of hitting like plastic.
+    // Glazed white porcelain: warm ivory-white body with a deep clearcoat and
+    // a soft pearl sheen. Highlights roll over the spherical head and shoulder
+    // instead of hitting like plastic; the environment adds cool/warm bounce.
     mat = new T.MeshPhysicalMaterial({
-      color: new T.Color('#111214'),
-      roughness: 0.30,
+      color: new T.Color('#F1EDE4'),
+      roughness: 0.34,
       metalness: 0.0,
-      clearcoat: 0.92,
-      clearcoatRoughness: 0.115,
-      envMapIntensity: 0.68,
+      clearcoat: 1.0,
+      clearcoatRoughness: 0.085,
+      envMapIntensity: 1.12,
       specularIntensity: 1.0,
-      specularColor: new T.Color('#FFF1DC'),
+      specularColor: new T.Color('#FFFFFF'),
       ior: 1.52,
       bumpMap: store.tex.bump || null,
-      bumpScale: 0.0035,
+      bumpScale: 0.0022,
       roughnessMap: store.tex.rough || null,
-      sheen: 0.10,
-      sheenColor: new T.Color('#6C5B45'),
-      sheenRoughness: 0.5,
+      sheen: 0.55,
+      sheenColor: new T.Color('#FFF7EA'),
+      sheenRoughness: 0.32,
     });
-    mat.name = 'pawn-obsidian-lacquer';
+    mat.name = 'pawn-white-porcelain';
     store.mats.set(id, mat);
     return mat;
   }
@@ -730,12 +730,16 @@
     var special = (o.special === 'music' || o.special === 'sun') ? o.special
       : ((o.theme === 'music' || o.theme === 'sun') ? o.theme : null);
     var key = special || (PALETTE[o.theme] ? o.theme : 'coral');
+    // Variable pedestal height: top surface stays at local y = 0, body extends
+    // down to -H; the scene places the group at y = topY so the body rests on
+    // the paper floor. Inlays remain on the top face.
+    var H = (typeof o.height === 'number' && isFinite(o.height)) ? clamp(o.height, 0.6, 2.4) : BLOCK_HEIGHT;
     var store = getStore(T);
 
     var group = new T.Group();
     group.name = 'block-' + shape + '-' + key;
 
-    var body = new T.Mesh(getBlockGeo(store, T, shape, s), getBodyMat(store, T, key));
+    var body = new T.Mesh(getBlockGeo(store, T, shape, s, H), getBodyMat(store, T, key));
     body.name = 'block-body';
     body.castShadow = true;
     body.receiveShadow = true;
@@ -751,9 +755,9 @@
       s: s,
       theme: key,
       special: special,
-      height: BLOCK_HEIGHT,
+      height: H,
       top: 0,
-      bottom: -BLOCK_HEIGHT,
+      bottom: -H,
     };
     return group;
   }
@@ -781,14 +785,6 @@
     collar.castShadow = true;
     collar.receiveShadow = true;
     group.add(collar);
-
-    // tiny coral pin dot on the chest, facing the default 45° camera
-    var pin = new T.Mesh(getPinGeo(store, T), getPinMat(store, T));
-    pin.name = 'pawn-pin';
-    pin.position.set(0.143, 0.602, 0.143);
-    pin.castShadow = true;
-    pin.receiveShadow = true;
-    group.add(pin);
 
     group.userData = {
       type: 'pawn',

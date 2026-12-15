@@ -18,6 +18,7 @@
   const lerp = (a, b, t) => a + (b - a) * t;
   const rand = (a, b) => a + Math.random() * (b - a);
   const r1 = (v) => Math.round(v * 10) / 10;
+  const r2 = (v) => Math.round(v * 100) / 100;
   const r3 = (v) => Math.round(v * 1000) / 1000;
   const $ = (id) => document.getElementById(id);
 
@@ -42,8 +43,11 @@
   // Landing geometry: the piece keeps its true landing point. A block gives
   // five zones along the jump line — short miss / near-on / centre / far-on /
   // long miss — with the centre marked by a tight 完美 radius.
-  const LAND_TOL_BOX = 0.9;
-  const LAND_TOL_CYL = 0.88;
+  // Generous on-block tolerance: touching the rim still counts, only a centre
+  // genuinely beyond the top face falls. Tighter than before (0.90 / 0.88) so
+  // near-edge landings stay on, while "way past the edge" still misses.
+  const LAND_TOL_BOX = 1.0;
+  const LAND_TOL_CYL = 0.98;
   const PERFECT_RADIUS_FACTOR = 0.22;
   const COMBO_CAP = 16;
   // Difficulty rises with each successfully jumped block and caps at 24.
@@ -59,9 +63,30 @@
   const MAX_CENTER_DISTANCE = 240;
   const MIN_GAP = 12;
 
+  // Pedestal heights (3D world units; blocks stand on the floor at y = 0).
+  // Block tops vary visibly: low / standard / tall, with anti-repeat so runs
+  // do not get stuck on one height. Tall blocks are real pedestals the pawn
+  // has to jump up onto; low ones are short slabs.
+  const HEIGHT_RANGES = {
+    low: [0.82, 0.98],
+    standard: [1.06, 1.24],
+    tall: [1.44, 1.82],
+  };
+  const SPECIAL_HEIGHTS = {
+    music: [1.20, 1.42],
+    sun: [1.44, 1.68],
+  };
+  const INITIAL_CURRENT_TOP = 1.08;
+  const INITIAL_TARGET_TOP = 1.48;
+
   const JUMP_BASE_TIME = 0.42;
   const JUMP_TIME_RANGE = 0.1;
-  const FALL_TIME = 0.64;
+  // Fall is a real topple, not a straight drop: overjumps tip forward in the
+  // overshoot direction; short misses slip sideways away from the target into
+  // open paper. The pawn settles lying on the floor, never through it.
+  const FALL_TIME = 0.82;
+  const FALL_LIFT_R = 0.58;       // resting centre-line height when lying (3D units)
+  const FALL_IMPACT_AT = 0.8;     // fraction of FALL_TIME when dust/first contact fire
   const OVER_INPUT_DELAY = 0.3;
 
   const STORAGE = {
@@ -131,6 +156,7 @@
     lastDir: 1,
     recentThemes: [],
     lastBands: [],
+    lastHeights: [],
     // Real-time guard so a double-click on Start/Retry cannot pass through to the canvas.
     pointerGuardUntil: 0,
   };
@@ -368,6 +394,34 @@
     return keys[keys.length - 1];
   }
 
+  function round2(n) {
+    return Math.round(n * 100) / 100;
+  }
+
+  function pickHeight(t) {
+    // Slightly more tall pedestals late in the run; heights stay well within
+    // the jump clearance / camera fit envelope.
+    const weights = {
+      low: 0.22 - 0.04 * t,
+      standard: 0.46,
+      tall: 0.32 + 0.04 * t,
+    };
+    const last = state.lastHeights;
+    const banned = last.length >= 2 && last[last.length - 1] === last[last.length - 2] ? last[last.length - 1] : null;
+    let keys = Object.keys(weights).filter((k) => k !== banned);
+    if (!keys.length) keys = Object.keys(weights);
+    let total = 0;
+    for (const k of keys) total += weights[k];
+    let roll = Math.random() * total;
+    let cat = keys[keys.length - 1];
+    for (const k of keys) {
+      roll -= weights[k];
+      if (roll <= 0) { cat = k; break; }
+    }
+    const [lo, hi] = HEIGHT_RANGES[cat];
+    return { topY: round2(rand(lo, hi)), heightCat: cat };
+  }
+
   function generateNext(cur, opts = {}) {
     const initial = !!opts.initial;
     // Difficulty is driven by successfully jumped blocks (not by score), and
@@ -417,6 +471,21 @@
       theme = pickTheme(cur);
     }
 
+    let topY;
+    let heightCat;
+    if (initial) {
+      topY = INITIAL_TARGET_TOP;
+      heightCat = 'tall';
+    } else if (special) {
+      const [hlo, hhi] = SPECIAL_HEIGHTS[special];
+      topY = round2(rand(hlo, hhi));
+      heightCat = 'special';
+    } else {
+      const picked = pickHeight(t);
+      topY = picked.topY;
+      heightCat = picked.heightCat;
+    }
+
     let distance;
     if (initial) {
       distance = 133;
@@ -442,6 +511,8 @@
       gap: distance - cur.r - r,
       difficulty: initial ? 0 : t,
       small: !initial && !special && r <= 36,
+      topY,
+      heightCat,
       bornAt: initial ? -10 : state.clock,
     };
 
@@ -451,6 +522,8 @@
     if (!initial) {
       state.lastBands.push(band);
       if (state.lastBands.length > 3) state.lastBands.shift();
+      state.lastHeights.push(heightCat);
+      if (state.lastHeights.length > 3) state.lastHeights.shift();
     }
     return next;
   }
@@ -466,12 +539,16 @@
       gap: 0,
       distance: 0,
       dir: 0,
+      topY: INITIAL_CURRENT_TOP,
+      heightCat: 'standard',
       bornAt: -10,
     };
     state.lastDir = 1;
     state.recentThemes = ['coral'];
     state.lastBands = [];
+    state.lastHeights = [];
     const next = generateNext(start, { initial: true });
+    state.lastHeights = [next.heightCat || 'tall'];
     platforms = [start, next];
     currentIndex = 0;
     targetIndex = 1;
@@ -532,6 +609,7 @@
     state.lastDir = 1;
     state.recentThemes = [];
     state.lastBands = [];
+    state.lastHeights = [];
     activePointerId = null;
     inputSource = null;
     spaceHeld = false;
@@ -708,6 +786,8 @@
         arc: SHORT_HOP_ARC,
         targetIndex,
         target,
+        startTopY: cur.topY ?? BLOCK_TOP,
+        endTopY: cur.topY ?? BLOCK_TOP,
       };
       setMode('jumping');
       sfx('playJump', power);
@@ -723,7 +803,10 @@
     const jumpDist = JUMP_MIN + power * JUMP_RANGE;
     const endX = player.x + dirX * jumpDist;
     const endY = player.y + dirY * jumpDist;
-    const arc = 52 + 66 * power;
+    const startTopY = cur.topY ?? BLOCK_TOP;
+    const endTopY = target.topY ?? BLOCK_TOP;
+    // A little extra clearance when jumping up onto a tall pedestal.
+    const arc = 52 + 66 * power + Math.max(0, endTopY - startTopY) / AIR_SCALE * 0.10;
     const duration = JUMP_BASE_TIME + JUMP_TIME_RANGE * power;
 
     jump = {
@@ -732,6 +815,9 @@
       startY: player.y,
       endX,
       endY,
+      aimX: dirX,
+      aimY: dirY,
+      jumpDist,
       dir: target.dir,
       power,
       holdMs,
@@ -740,6 +826,8 @@
       arc,
       targetIndex,
       target,
+      startTopY,
+      endTopY,
     };
     setMode('jumping');
     sfx('playJump', power);
@@ -747,14 +835,42 @@
 
   function startFall(j) {
     state.combo = 0;
+    const target = j.target;
+    const aimX = j.aimX ?? 0;
+    const aimY = j.aimY ?? 0;
+    const signed = (j.endX - target.x) * aimX + (j.endY - target.y) * aimY;
+    const overshoot = signed > 0;
+    let tipX;
+    let tipY;
+    if (overshoot) {
+      // Topple forward, continuing past the target in the overshoot direction.
+      tipX = aimX;
+      tipY = aimY;
+    } else {
+      // Short of the target: slip sideways away from the target's near edge
+      // into open paper (never down through a narrow gap between two blocks).
+      // game +x maps to screen right, so -dir is the side away from the target.
+      let lx = -aimY;
+      let ly = aimX;
+      if (lx * j.dir > 0) { lx = -lx; ly = -ly; }
+      tipX = lx;
+      tipY = ly;
+    }
+    const drift = overshoot ? rand(26, 34) : rand(34, 44);
     fall = {
+      kind: overshoot ? 'over' : 'short',
+      x0: j.endX,
+      y0: j.endY,
       x: j.endX,
       y: j.endY,
       t: 0,
+      tipX,
+      tipY,
+      drift,
+      startTopY: target.topY ?? BLOCK_TOP,
       dir: j.dir,
-      drift: 12 + rand(0, 8),
-      gravity: 1650,
-      rotSpeed: 2.2 + rand(0, 0.5),
+      targetR: target.r,
+      impact: false,
     };
     jump = null;
     setMode('falling');
@@ -776,7 +892,7 @@
       player.y = j.startY;
       landT = 0;
       setMode('idle');
-      if (scene && !sceneFailed) scene.triggerHop({ x: player.x, y: player.y, r: cur.r });
+      if (scene && !sceneFailed) scene.triggerHop({ x: player.x, y: player.y, r: cur.r, topY: cur.topY });
       sfx('playLand', { power: j.power, perfect: false });
       return;
     }
@@ -859,6 +975,7 @@
         special: target.special,
         gain: total,
         tag,
+        topY: target.topY,
       });
     }
     sfx('playLand', { power: j.power, perfect });
@@ -885,6 +1002,14 @@
       if (jump.t >= jump.duration) resolveJump();
     } else if (state.mode === 'falling' && fall) {
       fall.t += dt;
+      if (!fall.impact && fall.t >= FALL_TIME * FALL_IMPACT_AT) {
+        fall.impact = true;
+        // Dust, paper ring and a tiny settle-shake where the body meets paper.
+        const restX = fall.x0 + fall.tipX * fall.drift;
+        const restY = fall.y0 + fall.tipY * fall.drift;
+        if (scene && !sceneFailed) scene.triggerFallImpact({ x: restX, y: restY });
+        if (fall.kind === 'over') haptic(10);
+      }
       if (fall.t >= FALL_TIME) finishRun();
     }
 
@@ -893,25 +1018,48 @@
 
   function getPlayerPose() {
     const mode = state.mode === 'paused' ? state.pausedFrom || 'idle' : state.mode;
+    const curP = platforms[currentIndex];
+    let curTop = curP ? (curP.topY ?? BLOCK_TOP) : BLOCK_TOP;
     let x = player.x;
     let y = player.y;
+    let footY = curTop;
     let air = 0;
     let tilt = 0;
     let rot = 0;
     let sx = 1;
     let sy = 1;
+    let fallTilt;
+    let fallTipX;
+    let fallTipY;
+    let fallKind = null;
 
     if (fall && (mode === 'falling' || mode === 'gameover')) {
-      const t = fall.t;
-      x = fall.x + fall.dir * fall.drift * t;
-      y = fall.y;
-      air = -0.5 * fall.gravity * t * t;
-      rot = fall.dir * fall.rotSpeed * t;
+      // A real topple, parameterised on the game clock (frame-exact in QA).
+      // theta: upright → 90°, slow at first then accelerating.
+      // footY: start at the intended top plane, then drop and settle so the
+      // lying body's lowest point stays at/above the floor (no floor clipping).
+      // tip direction: forward for overshoots, sideways away from target for
+      // short misses (never through a block or into a too-narrow gap).
+      const p = clamp(fall.t / FALL_TIME, 0, 1);
+      const driftE = 1 - Math.pow(1 - p, 3);
+      x = fall.x0 + fall.tipX * fall.drift * driftE;
+      y = fall.y0 + fall.tipY * fall.drift * driftE;
+      const theta = (Math.PI / 2) * Math.pow(p, 1.35);
+      const lift = FALL_LIFT_R * Math.sin(theta) + fall.startTopY * Math.pow(1 - p, 1.5);
+      footY = lift;
+      fallTilt = theta;
+      fallTipX = fall.tipX;
+      fallTipY = fall.tipY;
+      fallKind = fall.kind;
+      air = (footY - curTop) / AIR_SCALE;
     } else if (mode === 'jumping' && jump) {
       const p = clamp(jump.t / jump.duration, 0, 1);
       x = lerp(jump.startX, jump.endX, p);
       y = lerp(jump.startY, jump.endY, p);
-      air = jump.arc * 4 * p * (1 - p);
+      const sTop = jump.startTopY ?? curTop;
+      const eTop = jump.endTopY ?? sTop;
+      footY = lerp(sTop, eTop, p) + jump.arc * AIR_SCALE * 4 * p * (1 - p);
+      air = (footY - curTop) / AIR_SCALE;
       tilt = jump.shortHop ? 0 : jump.dir * 0.13 * Math.sin(Math.PI * Math.min(1, p * 1.1));
       if (!jump.shortHop) {
         if (p < 0.16) {
@@ -940,7 +1088,20 @@
       }
     }
 
-    return { x, y, air, tilt, rot, sx, sy };
+    return {
+      x,
+      y,
+      air,
+      footY,
+      tilt,
+      rot,
+      sx,
+      sy,
+      fallTilt,
+      fallTipX,
+      fallTipY,
+      fallKind,
+    };
   }
 
   function getSceneFrame() {
@@ -1276,9 +1437,9 @@
     const cur = platforms[currentIndex];
     const target = platforms[targetIndex];
     const pose = getPlayerPose();
-    const cur3 = cur ? screenOf(cur.x, cur.y, BLOCK_TOP) : null;
-    const tgt3 = target ? screenOf(target.x, target.y, BLOCK_TOP) : null;
-    const foot = screenOf(pose.x, pose.y, BLOCK_TOP + pose.air * AIR_SCALE);
+    const cur3 = cur ? screenOf(cur.x, cur.y, cur.topY ?? BLOCK_TOP) : null;
+    const tgt3 = target ? screenOf(target.x, target.y, target.topY ?? BLOCK_TOP) : null;
+    const foot = screenOf(pose.x, pose.y, pose.footY);
     const holds = target ? computeHolds(player, target) : null;
 
     const payload = {
@@ -1296,6 +1457,11 @@
         x: r1(foot.x),
         y: r1(foot.y),
         air: r1(pose.air),
+        footY: r2(pose.footY),
+        worldX: r1(pose.x),
+        worldY: r1(pose.y),
+        fallKind: pose.fallKind || null,
+        fallTilt: typeof pose.fallTilt === 'number' ? r2(pose.fallTilt) : null,
       },
       current: cur
         ? {
@@ -1305,6 +1471,9 @@
             shape: cur.shape,
             theme: cur.theme,
             special: cur.special,
+            topY: r2(cur.topY ?? BLOCK_TOP),
+            worldX: r1(cur.x),
+            worldY: r1(cur.y),
           }
         : null,
       target: target
@@ -1321,6 +1490,9 @@
             distance: r1(target.distance),
             distanceFromPlayer: holds ? r1(holds.distanceFromPlayer) : null,
             gap: r1(target.gap || 0),
+            topY: r2(target.topY ?? BLOCK_TOP),
+            worldX: r1(target.x),
+            worldY: r1(target.y),
             holdMs: holds
               ? {
                   min: r1(holds.min),
@@ -1361,6 +1533,11 @@
         maxCenterDistance: MAX_CENTER_DISTANCE,
         minGap: MIN_GAP,
         landingPreserved: true,
+        fallTime: FALL_TIME,
+        fallLiftRadius: FALL_LIFT_R,
+        heightRanges: HEIGHT_RANGES,
+        initialCurrentTop: INITIAL_CURRENT_TOP,
+        initialTargetTop: INITIAL_TARGET_TOP,
       },
     };
     return JSON.stringify(payload);

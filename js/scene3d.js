@@ -11,9 +11,10 @@
  *   update(frame, dt)   // camera, effects, transient animation (game clock)
  *   render(frame)       // WebGL + 2D overlay (floats, sparkles, grain, vignette)
  *   project(gx, gy, y)  // game world → CSS px (y = world height in 3D units)
- *   triggerLanding({ x, y, r, perfect, special, gain, tag })
- *   triggerHop({ x, y, r })
+ *   triggerLanding({ x, y, r, perfect, special, gain, tag, topY })
+ *   triggerHop({ x, y, r, topY })
  *   triggerFail({ x, y })
+ *   triggerFallImpact({ x, y })
  *   snap()              // snap camera on next update
  *   clearTransient()
  *   fallbackMessage()   // minimal message if WebGL is unavailable
@@ -102,6 +103,10 @@
     music: '#2F3A4C',
     sun: '#E0AE54',
   };
+
+  function topOf(p) {
+    return p && typeof p.topY === 'number' ? p.topY : BLOCK_TOP;
+  }
 
   function mapGame(gx, gy) {
     // Linear map so that the game's ±(0.8, -0.6) diagonal lands on the
@@ -554,9 +559,10 @@
         if (!p) return;
         const c = mapGame(p.x, p.y);
         const s = p.r * 0.022;
+        const top = topOf(p);
         for (const dx of [-s, s]) {
           for (const dz of [-s, s]) {
-            pts.push(new T.Vector3(c.x + dx, BLOCK_TOP + 0.08, c.z + dz));
+            pts.push(new T.Vector3(c.x + dx, top + 0.08, c.z + dz));
             pts.push(new T.Vector3(c.x + dx, 0, c.z + dz));
           }
         }
@@ -567,12 +573,42 @@
       const pawnH = (this.models.PAWN_HEIGHT || 1.62) * PAWN_SCALE;
       const pl = frame.player || (cur ? { x: cur.x, y: cur.y } : { x: 0, y: 0 });
       const pc = mapGame(pl.x, pl.y);
+      const footY = typeof pl.footY === 'number' ? pl.footY : (cur ? topOf(cur) : BLOCK_TOP);
       if (cur) {
-        // Pawn head at its TRUE standing point (which may be off-centre on the
-        // block). In play, leave a little extra headroom for the jump; in the
-        // menu still life the scene must stay clear of the title and CTA.
-        pts.push(new T.Vector3(pc.x, BLOCK_TOP + pawnH + 0.14, pc.z));
-        if (!menu) pts.push(new T.Vector3(pc.x, BLOCK_TOP + pawnH + 0.7, pc.z));
+        // Pawn head at its TRUE standing point (which may be off-centre and on
+        // a higher/lower pedestal). In play, leave headroom for the jump; in
+        // the menu still life the scene stays clear of the title and CTA.
+        pts.push(new T.Vector3(pc.x, footY + pawnH + 0.14, pc.z));
+        if (!menu) pts.push(new T.Vector3(pc.x, footY + pawnH + 0.7, pc.z));
+        // While falling the whole lying body must stay framed: add the real
+        // tilted head position plus a little body-radius margin around both
+        // ends (otherwise the fallen pawn can be cut off by the screen edge).
+        if (!menu && typeof pl.fallTilt === 'number' && typeof pl.fallTipX === 'number') {
+          const tx = pl.fallTipX;
+          const ty = pl.fallTipY;
+          let dx3 = 0.625 * tx + 0.8333 * ty;
+          let dz3 = -0.625 * tx + 0.8333 * ty;
+          const dl = Math.hypot(dx3, dz3) || 1;
+          dx3 /= dl;
+          dz3 /= dl;
+          const sinT = Math.sin(pl.fallTilt);
+          const cosT = Math.cos(pl.fallTilt);
+          const foot = new T.Vector3(pc.x, footY, pc.z);
+          const head = new T.Vector3(
+            pc.x + dx3 * pawnH * sinT,
+            footY + pawnH * cosT,
+            pc.z + dz3 * pawnH * sinT
+          );
+          const addDisc = (v, rad) => {
+            pts.push(v.clone());
+            pts.push(v.clone().addScaledVector(CAM_RIGHT, rad));
+            pts.push(v.clone().addScaledVector(CAM_RIGHT, -rad));
+            pts.push(v.clone().addScaledVector(CAM_UP, rad * 0.75));
+            pts.push(v.clone().addScaledVector(CAM_UP, -rad * 0.75));
+          };
+          addDisc(foot, 0.62);
+          addDisc(head, 0.62);
+        }
       }
       if (!menu && tgt && cur) {
         // Keep the arc inside the frame near the midpoint of the jump.
@@ -580,7 +616,7 @@
         pts.push(
           new T.Vector3(
             (pc.x + b.x) / 2,
-            BLOCK_TOP + pawnH + 0.82,
+            Math.max(footY, topOf(tgt)) + pawnH + 0.82,
             (pc.z + b.z) / 2
           )
         );
@@ -615,14 +651,15 @@
       const halfH = Math.max(0.35, (vMax - vMin) / 2);
 
       const menu = frame.mode === 'menu';
+      const falling = frame.mode === 'falling' || frame.mode === 'gameover';
       const aspect = this.W / this.H;
       const tan = Math.tan((FOV * Math.PI) / 360);
-      const padW = menu ? 1.34 : 1.2;
-      const padH = menu ? 1.52 : 1.22;
+      const padW = menu ? 1.34 : falling ? 1.42 : 1.2;
+      const padH = menu ? 1.52 : falling ? 1.36 : 1.22;
       const distW = (halfW * padW) / (tan * aspect);
       const distH = (halfH * padH) / tan;
       let dist = Math.max(distW, distH) + 2.6;
-      dist = clamp(dist, 7.5, 78);
+      dist = clamp(dist, 7.5, 105);
 
       // Desired vertical centre of the still life (CSS px fraction).
       const centerY = menu ? 0.525 : 0.545;
@@ -645,7 +682,10 @@
         this.cam.ready = true;
         this.snapNext = false;
       } else {
-        const k = 1 - Math.exp(-6.2 * dt);
+        // Follow a falling pawn a little faster so it stays comfortably in
+        // frame while it topples away from the blocks.
+        const follow = frame.mode === 'falling' || frame.mode === 'gameover' ? 11 : 6.2;
+        const k = 1 - Math.exp(-follow * dt);
         this.cam.focus.lerp(desired.focus, k);
         this.cam.dist += (desired.dist - this.cam.dist) * k;
       }
@@ -741,13 +781,15 @@
       for (const p of frame.platforms) {
         if (this.entries.has(p)) continue;
         const pos = mapGame(p.x, p.y);
+        const topY = topOf(p);
         const g = this.models.createBlock(T, {
           shape: p.shape,
           r: p.r,
           theme: p.theme,
           special: p.special || null,
+          height: topY,
         });
-        g.position.set(pos.x, BLOCK_TOP, pos.z);
+        g.position.set(pos.x, topY, pos.z);
         const mats = [];
         g.traverse((o) => {
           if (o.isMesh) {
@@ -778,13 +820,13 @@
         const blobScale = s * 3.7;
         blob.scale.set(blobScale, blobScale, 1);
         this.scene.add(g, blob);
-        this.entries.set(p, { group: g, blob, blobScale, mats, fade: 0 });
+        this.entries.set(p, { group: g, blob, blobScale, mats, fade: 0, baseY: topY });
       }
     }
 
     /* ---------------- Transient triggers -------------------------------- */
 
-    _spawnRing({ x, y, color, alpha, r0, r1, life, delay = 0, width = 1 }) {
+    _spawnRing({ x, y, color, alpha, r0, r1, life, delay = 0, width = 1, y3 = BLOCK_TOP + 0.014 }) {
       const prefix = String(color).replace('#', '');
       const c = new T.Color(`#${prefix}`);
       const geo = new T.RingGeometry(1 - 0.055 * width, 1, 72, 1);
@@ -799,7 +841,7 @@
       const mesh = new T.Mesh(geo, mat);
       const pos = mapGame(x, y);
       mesh.rotation.x = -Math.PI / 2;
-      mesh.position.set(pos.x, BLOCK_TOP + 0.014, pos.z);
+      mesh.position.set(pos.x, y3, pos.z);
       mesh.renderOrder = 5;
       mesh.visible = false;
       this.scene.add(mesh);
@@ -813,7 +855,7 @@
       r.mat.dispose();
     }
 
-    _spawnFlash({ x, y, color, alpha, r0, r1, life }) {
+    _spawnFlash({ x, y, color, alpha, r0, r1, life, y3 = BLOCK_TOP + 0.011 }) {
       const c = new T.Color(color);
       const mat = new T.MeshBasicMaterial({
         map: this.glowTex,
@@ -827,7 +869,7 @@
       const mesh = new T.Mesh(new T.PlaneGeometry(1, 1), mat);
       const pos = mapGame(x, y);
       mesh.rotation.x = -Math.PI / 2;
-      mesh.position.set(pos.x, BLOCK_TOP + 0.011, pos.z);
+      mesh.position.set(pos.x, y3, pos.z);
       mesh.renderOrder = 4;
       mesh.visible = false;
       this.scene.add(mesh);
@@ -841,8 +883,9 @@
       f.mat.dispose();
     }
 
-    triggerHop({ x, y, r }) {
+    triggerHop({ x, y, r, topY }) {
       if (this.failed) return;
+      const top = typeof topY === 'number' ? topY : BLOCK_TOP;
       const s = r * 0.022;
       this._spawnRing({
         x,
@@ -853,20 +896,22 @@
         r1: s * 0.94,
         life: 0.46,
         width: 0.9,
+        y3: top + 0.014,
       });
       this._spawnParticles(
-        this._landingScreen(x, y),
+        this._landingScreen(x, y, top),
         4,
         { spread: 26, up: [16, 42], colors: ['#D9C7A6', '#B9A98C'], shapes: ['dot'], size: [1.6, 2.8], life: [0.35, 0.55] }
       );
     }
 
-    _landingScreen(x, y) {
-      return this.project(x, y, BLOCK_TOP);
+    _landingScreen(x, y, top = BLOCK_TOP) {
+      return this.project(x, y, top);
     }
 
-    triggerLanding({ x, y, r, perfect, special, gain, tag }) {
+    triggerLanding({ x, y, r, perfect, special, gain, tag, topY }) {
       if (this.failed) return;
+      const top = typeof topY === 'number' ? topY : BLOCK_TOP;
       const s = r * 0.022;
       this._spawnRing({
         x,
@@ -877,6 +922,7 @@
         r1: s * 1.0,
         life: perfect ? 0.66 : 0.52,
         width: perfect ? 1.35 : 1.0,
+        y3: top + 0.014,
       });
       if (perfect) {
         this._spawnRing({
@@ -889,6 +935,7 @@
           life: 0.7,
           delay: 0.08,
           width: 0.95,
+          y3: top + 0.015,
         });
         this._spawnFlash({
           x,
@@ -898,6 +945,7 @@
           r0: s * 2.6,
           r1: s * 5.6,
           life: 0.5,
+          y3: top + 0.012,
         });
       } else if (special) {
         this._spawnRing({
@@ -910,10 +958,11 @@
           life: 0.62,
           delay: 0.07,
           width: 0.9,
+          y3: top + 0.014,
         });
       }
 
-      const sp = this._landingScreen(x, y);
+      const sp = this._landingScreen(x, y, top);
       if (perfect) {
         this._spawnParticles(sp, reduceMotion ? 4 : 9, {
           spread: 44,
@@ -963,6 +1012,7 @@
         this.floats.push({
           x,
           y,
+          topY: top,
           t: 0,
           life: tag ? 1.35 : 1.05,
           tag: tag || '',
@@ -976,6 +1026,32 @@
       void y;
       if (this.failed) return;
       this.shake = { t: 0.32, dur: 0.32, amp: 0.05 };
+    }
+
+    // Soft dust + paper ring when the fallen pawn settles on the floor.
+    triggerFallImpact({ x, y }) {
+      if (this.failed) return;
+      this._spawnRing({
+        x,
+        y,
+        color: '#3a332a',
+        alpha: 0.2,
+        r0: 0.3,
+        r1: 1.55,
+        life: 0.5,
+        width: 0.8,
+        y3: 0.016,
+      });
+      this._spawnParticles(this.project(x, y, 0.07), 5, {
+        spread: 40,
+        up: [8, 26],
+        gravity: 45,
+        colors: ['#D8CBB4', '#C6B79D', '#E7DCC7'],
+        shapes: ['dot'],
+        size: [1.6, 3.2],
+        life: [0.35, 0.6],
+      });
+      this.shake = { t: 0.16, dur: 0.16, amp: 0.02 };
     }
 
     _spawnParticles(screenPos, count, opts) {
@@ -1147,7 +1223,7 @@
       // Twinkles around a special target block.
       const tgt = frame.platforms[frame.targetIndex];
       if (tgt && tgt.special && frame.mode !== 'menu' && frame.mode !== 'gameover' && frame.mode !== 'falling') {
-        const p = this.project(tgt.x, tgt.y, BLOCK_TOP + 0.58);
+        const p = this.project(tgt.x, tgt.y, topOf(tgt) + 0.58);
         const s = clamp(viewScale(this.W, this.H), 0.85, 1.25);
         const bob = Math.sin(frame.clock * 1.8) * 3;
         const c1 = tgt.special === 'music' ? '#E8CD92' : '#FFF4D8';
@@ -1192,7 +1268,7 @@
         const anchor = this.project(
           f.x,
           f.y,
-          BLOCK_TOP + (this.models.PAWN_HEIGHT || 1.62) * PAWN_SCALE + 0.68
+          (typeof f.topY === 'number' ? f.topY : BLOCK_TOP) + (this.models.PAWN_HEIGHT || 1.62) * PAWN_SCALE + 0.68
         );
         const p = clamp(f.t / f.life, 0, 1);
         const rise = easeOutCubic(p) * 22;
@@ -1266,7 +1342,7 @@
         const ap = p.bornAt < 0 ? 1 : easeOutCubic(clamp((frame.clock - p.bornAt) / 0.5, 0, 1));
         const sc = 0.84 + 0.16 * ap;
         entry.group.scale.setScalar(sc);
-        entry.group.position.y = BLOCK_TOP + (1 - ap) * 0.3;
+        entry.group.position.y = entry.baseY + (1 - ap) * 0.3;
         entry.blob.material.opacity = 0.34 * ap * (1 - entry.fade * 0.55);
         entry.blob.scale.set(entry.blobScale * (0.8 + 0.2 * ap), entry.blobScale * (0.8 + 0.2 * ap), 1);
       }
@@ -1274,24 +1350,41 @@
       // Pawn transform.
       const pl = frame.player;
       const pm = mapGame(pl.x, pl.y);
-      const air = Math.max(-120, pl.air || 0);
-      const footY = BLOCK_TOP + air * AIR_SCALE;
+      const curTop = frame.platforms[frame.currentIndex] ? topOf(frame.platforms[frame.currentIndex]) : BLOCK_TOP;
+      const footY = typeof pl.footY === 'number' ? pl.footY : curTop + (pl.air || 0) * AIR_SCALE;
       this.pawn.position.set(pm.x, footY, pm.z);
       const sy = clamp(pl.sy || 1, 0.55, 1.35);
       const sx = clamp(pl.sx || 1, 0.7, 1.4);
       this.pawn.scale.set(sx * PAWN_SCALE, sy * PAWN_SCALE, sx * PAWN_SCALE);
 
-      // Lean/roll in screen space: rotate around the camera forward axis.
+      // Normal play: lean/roll in screen space around the camera forward axis.
+      // Fall: tip around a horizontal ground-plane axis toward the fall direction
+      // (overjumps topple forward in the overshoot direction; short misses slip
+      // sideways away from the target), so the pawn never cuts through a block.
       const qYaw = new T.Quaternion().setFromAxisAngle(new T.Vector3(0, 1, 0), -0.35);
-      const lean = -(pl.tilt || 0) - (pl.rot || 0);
-      const qLean = new T.Quaternion().setFromAxisAngle(CAM_FORWARD, lean);
-      this.pawn.quaternion.copy(qLean).multiply(qYaw);
+      if (typeof pl.fallTilt === 'number' && typeof pl.fallTipX === 'number') {
+        const tx = pl.fallTipX;
+        const ty = pl.fallTipY;
+        let dx3 = 0.625 * tx + 0.8333 * ty;
+        let dz3 = -0.625 * tx + 0.8333 * ty;
+        const dl = Math.hypot(dx3, dz3) || 1;
+        dx3 /= dl;
+        dz3 /= dl;
+        const tipAxis = new T.Vector3(0, 1, 0).cross(new T.Vector3(dx3, 0, dz3)).normalize();
+        const qTip = new T.Quaternion().setFromAxisAngle(tipAxis, pl.fallTilt);
+        this.pawn.quaternion.copy(qTip).multiply(qYaw);
+      } else {
+        const lean = -(pl.tilt || 0) - (pl.rot || 0);
+        const qLean = new T.Quaternion().setFromAxisAngle(CAM_FORWARD, lean);
+        this.pawn.quaternion.copy(qLean).multiply(qYaw);
+      }
 
-      // Pawn contact shadow blob on the block top while grounded.
-      const airNorm = clamp((pl.air || 0) / 120, 0, 1);
+      // Pawn contact shadow blob on the current block top while grounded.
+      const lift = Math.max(0, footY - curTop);
+      const airNorm = clamp(lift / 1.4, 0, 1);
       const grounded = frame.mode !== 'falling' && frame.mode !== 'gameover';
       const blobA = grounded ? 0.34 * (1 - airNorm * 0.85) : 0;
-      this.pawnBlob.position.set(pm.x, BLOCK_TOP + 0.006, pm.z);
+      this.pawnBlob.position.set(pm.x, curTop + 0.006, pm.z);
       this.pawnBlob.material.opacity = blobA;
       const bs = 2.05 * (1 - airNorm * 0.4);
       this.pawnBlob.scale.set(bs, bs, 1);
