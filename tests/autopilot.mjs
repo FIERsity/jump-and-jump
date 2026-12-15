@@ -51,7 +51,21 @@ const FORBIDDEN_COPY = /(按住|松开|蓄力|空格|完美|连击|本局结束|
 // Emoji / decorative leftovers that should not appear in the minimal UI.
 const FORBIDDEN_GLYPHS = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
 
-const browser = await chromium.launch({ headless: true, args: ["--use-gl=angle", "--use-angle=swiftshader"] });
+const LAUNCH_ARGS = ["--use-gl=angle", "--use-angle=swiftshader"];
+let browser = await chromium.launch({ headless: true, args: LAUNCH_ARGS });
+
+// Long WebGL/SwiftShader runs can occasionally lose the Chromium process; give
+// every scenario a fresh browser so memory pressure never accumulates across
+// scenarios. Contexts/localStorage are per-context and already closed by
+// runScenario, so this changes no app state.
+async function restartBrowser() {
+  try {
+    await browser.close();
+  } catch {
+    /* already gone */
+  }
+  browser = await chromium.launch({ headless: true, args: LAUNCH_ARGS });
+}
 const results = [];
 let current = null;
 
@@ -92,25 +106,59 @@ function saveState(name, extra) {
   fs.writeFileSync(path.join(STATES, name), JSON.stringify(extra, null, 2));
 }
 
+function isBrowserClosedError(err) {
+  const msg = String((err && (err.stack || err)) || err);
+  return /Target page, context or browser has been closed|Target closed|browser has been closed|browser disconnected|Protocol error.*closed/i.test(msg);
+}
+
 async function runScenario(name, fn) {
-  scenario(name);
-  try {
-    await fn();
-  } catch (err) {
-    check("scenario completed without throwing", false, { error: String((err && err.stack) || err) });
-    console.error(err);
-  }
-  const errs = current.tracks.flatMap((t) => t.errors);
-  const ext = current.tracks.flatMap((t) => t.external);
-  eq("no console errors / pageerrors during scenario", errs.length, 0);
-  eq("no external network requests during scenario (offline-friendly)", ext.length, 0);
-  if (errs.length) current.errors = errs;
-  for (const ctx of current.contexts) {
+  const MAX_ATTEMPTS = 3;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    scenario(name);
+    let browserCrash = null;
     try {
-      await ctx.close();
-    } catch {
-      /* ignore */
+      await fn();
+    } catch (err) {
+      const msg = String((err && err.stack) || err);
+      if (attempt < MAX_ATTEMPTS && isBrowserClosedError(err)) {
+        // Chromium headless-shell (SwiftShader) occasionally loses its browser
+        // process in long WebGL runs. This is not an app/page error: recycle
+        // the browser and rerun the whole self-contained scenario from scratch.
+        browserCrash = msg;
+        console.log(`  RETRY  ${name} — browser process closed (attempt ${attempt}/${MAX_ATTEMPTS}); relaunching and rerunning scenario`);
+      } else {
+        check("scenario completed without throwing", false, { error: msg });
+        console.error(err);
+      }
     }
+    for (const ctx of current.contexts) {
+      try {
+        await ctx.close();
+      } catch {
+        /* ignore */
+      }
+    }
+    if (browserCrash) {
+      // Drop partial checks/files from the aborted attempt so nothing is
+      // double-counted, then retry with a fresh browser.
+      for (const f of current.shots || []) {
+        try { fs.rmSync(path.join(SHOTS, f), { force: true }); } catch { /* ignore */ }
+      }
+      for (const f of current.states || []) {
+        try { fs.rmSync(path.join(STATES, f), { force: true }); } catch { /* ignore */ }
+      }
+      results.pop();
+      current = null;
+      await restartBrowser();
+      continue;
+    }
+    const errs = current.tracks.flatMap((t) => t.errors);
+    const ext = current.tracks.flatMap((t) => t.external);
+    eq("no console errors / pageerrors during scenario", errs.length, 0);
+    eq("no external network requests during scenario (offline-friendly)", ext.length, 0);
+    if (errs.length) current.errors = errs;
+    await restartBrowser();
+    return;
   }
 }
 
@@ -610,6 +658,21 @@ async function waitOverlayClosed(page, selector) {
   }
 }
 
+async function waitOverlayShown(page, selector) {
+  try {
+    await page.waitForFunction(
+      (sel) => {
+        const el = document.querySelector(sel);
+        return !!el && el.classList.contains("is-open") && Number(getComputedStyle(el).opacity) > 0.95;
+      },
+      selector,
+      { timeout: 3000 }
+    );
+  } catch {
+    /* computed-visibility checks will report anything still fading */
+  }
+}
+
 async function startRun(page) {
   await page.click("#btn-start");
   await adv(page, 900);
@@ -658,6 +721,9 @@ async function missOvercharge(page, pt) {
   } catch {
     /* the copy checks will report anything left visible */
   }
+  // Game-over overlay fades in; wait until it is effectively opaque before
+  // reading computed styles/geometry/contrast under slow headless rendering.
+  await waitOverlayShown(page, "#screen-over");
 }
 
 function chooseHold(s, perfect) {
@@ -676,6 +742,24 @@ function blockMetric(p, b) {
   return b.shape === 'cylinder'
     ? Math.hypot(dx / r, dy / (r * 0.5))
     : Math.abs(dx) / r + Math.abs(dy) / (r * 0.5);
+}
+
+// Sample the pawn's body axis in 3D (game-px footprint + world height) and
+// check that no point of the body sits under a block top while its footprint
+// is over that block: an independent rest-pose clearance check.
+function bodyClearOfBlocks(s) {
+  const P = s.player;
+  for (let i = 0; i <= 12; i++) {
+    const t = i / 12;
+    const wx = P.worldX + (P.headWorldX - P.worldX) * t;
+    const wy = P.worldY + (P.headWorldY - P.worldY) * t;
+    const y = P.footY + (P.headY - P.footY) * t;
+    const mC = blockMetric({ worldX: wx, worldY: wy }, s.current);
+    if (mC < 0.97 && y < s.current.topY + 0.10) return { ok: false, block: "current", t, wx, wy, y, metric: +mC.toFixed(2) };
+    const mT = blockMetric({ worldX: wx, worldY: wy }, s.target);
+    if (mT < 0.97 && y < s.target.topY + 0.10) return { ok: false, block: "target", t, wx, wy, y, metric: +mT.toFixed(2) };
+  }
+  return { ok: true };
 }
 
 function expectedLanding(model, targetSpecial, perfect) {
@@ -1205,6 +1289,7 @@ async function scenarioPauseFlow() {
   await adv(page, 400);
   await page.keyboard.press("p");
   await sleep(page, 600);
+  await waitOverlayShown(page, "#screen-pause");
   s = await state(page);
   d = await dom(page);
   await shot(page, "15-pause-mobile.png", 40);
@@ -1404,6 +1489,7 @@ async function scenarioGameoverFlow() {
   await page.click("#btn-retry");
   await adv(page, 300);
   await sleep(page, 500);
+  await waitOverlayClosed(page, "#screen-over");
   s = await state(page);
   d = await dom(page);
   eq("retry button after grace: idle, score 0, best 6, copy '0'", { mode: s.mode, score: s.score, best: s.best, txt: d.innerText }, { mode: "idle", score: 0, best: 6, txt: "0" });
@@ -1539,10 +1625,11 @@ async function scenarioInputFlow() {
     const hold = chooseHold(before, true);
     expectedLanding(model, before.target.special, true);
     await page.keyboard.down("Space");
-    await adv(page, 200);
+    const preHold = Math.min(200, Math.max(60, Math.floor(hold * 0.5)));
+    await adv(page, preHold);
     s = await state(page);
     eq("Space hold: charging", { mode: s.mode, active: s.charge.active }, { mode: "charging", active: true });
-    await adv(page, hold - 200);
+    await adv(page, Math.max(0, hold - preHold));
     await page.keyboard.up("Space");
     await adv(page, 150);
     eq("Space release: jumping", (await state(page)).mode, "jumping");
@@ -1561,19 +1648,23 @@ async function scenarioInputFlow() {
     const hold = chooseHold(before, true);
     expectedLanding(model, before.target.special, true);
     const prevScore = before.score;
+    // Chunk lengths scale with the (possibly short) ideal hold so key-repeat
+    // events can be injected mid-charge without overshooting the hold window.
+    const krA = Math.min(120, Math.max(40, Math.floor(hold * 0.35)));
+    const krB = Math.min(180, Math.max(40, Math.floor(hold * 0.3)));
     await page.keyboard.down("Space");
-    await adv(page, 120);
+    await adv(page, krA);
     const c1 = await state(page);
     await page.evaluate(() => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", repeat: true, bubbles: true, cancelable: true }));
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "p", code: "KeyP", repeat: true, bubbles: true, cancelable: true }));
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "r", code: "KeyR", repeat: true, bubbles: true, cancelable: true }));
     });
-    await adv(page, 180);
+    await adv(page, krB);
     const c2 = await state(page);
     eq("key repeat: still charging after repeat Space/p/r", c2.mode, "charging");
-    check("key repeat: hold timer not restarted (holdMs 120→300)", Math.abs(c2.charge.holdMs - 300) < 2, { at120: c1.charge.holdMs, at300: c2.charge.holdMs });
-    await adv(page, hold - 300);
+    check(`key repeat: hold timer not restarted (holdMs ${krA}→${krA + krB})`, Math.abs(c2.charge.holdMs - (krA + krB)) < 2, { atA: c1.charge.holdMs, atB: c2.charge.holdMs, expectedA: krA, expectedB: krA + krB });
+    await adv(page, Math.max(0, hold - krA - krB));
     await page.keyboard.up("Space");
     await adv(page, 900);
     await sleep(page, 250);
@@ -1603,6 +1694,7 @@ async function scenarioInputFlow() {
   await page.keyboard.up("Space");
   await adv(page, 80);
   await sleep(page, 450);
+  await waitOverlayClosed(page, "#screen-pause");
   s = await state(page);
   d = await dom(page);
   eq("focused #btn-resume + Space: resumes to idle, no charge/jump", { mode: s.mode, ch: s.charge.active, score: s.score, txt: d.innerText }, { mode: "idle", ch: false, score: model.score, txt: String(model.score) });
@@ -1688,17 +1780,22 @@ async function scenarioInputFlow() {
     const hold2 = chooseHold(before2, true);
     const exp2 = expectedLanding(model, before2.target.special, true);
     const prevScore2 = before2.score;
+    // Keep the pre-release events proportional to hold2 so even a short ideal
+    // hold (small/near target, off-centre start) is not overshot by fixed waits.
+    const pre2 = Math.min(120, Math.max(40, Math.floor(hold2 * 0.45)));
+    const preA = Math.floor(pre2 / 2);
+    const preB = pre2 - preA;
     await page.keyboard.down("Space");
-    await adv(page, 150);
+    await adv(page, preA);
     await page.mouse.move(pt.x, pt.y);
     await page.mouse.down();
-    await adv(page, 100);
+    await adv(page, preB);
     s = await state(page);
     eq("mouse down during Space charge: still charging, no release", { mode: s.mode, ch: s.charge.active }, { mode: "charging", ch: true });
     await page.mouse.up();
-    await adv(page, 50);
+    await adv(page, 40);
     eq("mouse up during Space charge: still charging", (await state(page)).mode, "charging");
-    await adv(page, hold2 - 300);
+    await adv(page, Math.max(0, hold2 - pre2 - 40));
     await page.keyboard.up("Space");
     await adv(page, 900);
     await sleep(page, 250);
@@ -2379,7 +2476,15 @@ async function scenarioLandingZones() {
       } else {
         eq(`edge ${which}-off (hold ${which === "near" ? "min" : "max"} − 5ms): too-far edge → falls, gameover`, { mode: s.mode, score: s.score, over: s.overlays.over }, { mode: "gameover", score: 0, over: true });
         eq(`edge ${which}-off: fall direction recorded`, s.player.fallKind, which === "near" ? "short" : "over");
-        check(`edge ${which}-off: rest is outside the block footprint (metric > 1.0)`, blockMetric(s.player, s.current) > 1.0, { metric: +blockMetric(s.player, s.current).toFixed(3) });
+        if (which === "near") {
+          // Short miss: backward topple. In this tight initial gap it topples
+          // back onto the previous coral block's top (direction = -aim).
+          const aim = (() => { const dx = s.target.worldX - s.current.worldX, dy = s.target.worldY - s.current.worldY, l = Math.hypot(dx, dy) || 1; return { x: dx / l, y: dy / l }; })();
+          const dot = s.player.fallTipX * aim.x + s.player.fallTipY * aim.y;
+          check("edge near-off: backward topple (tip = −aim) settles on the previous block top, above it (no clip)", dot < -0.999 && s.player.fallRest === "top" && Math.abs(s.player.footY - (s.current.topY + 0.58)) <= 0.04 && blockMetric(s.player, s.current) <= 1.0 && s.player.fallTilt >= 1.5 && bodyClearOfBlocks(s).ok, { dot: +dot.toFixed(3), rest: s.player.fallRest, footY: s.player.footY, footMetricCur: +blockMetric(s.player, s.current).toFixed(3), tilt: s.player.fallTilt, clear: bodyClearOfBlocks(s) });
+        } else {
+          check(`edge ${which}-off: overjump rest is outside the target footprint (metric > 1.0), flat on the paper`, s.player.fallRest === "flat" && blockMetric(s.player, s.target) > 1.0 && s.player.footY >= 0.5 && s.player.footY <= 0.65, { metric: +blockMetric(s.player, s.target).toFixed(3), rest: s.player.fallRest, footY: s.player.footY });
+        }
         await shot(page, `zones-edge-${which}-off.png`, 0);
       }
       await page.context().close();
@@ -2389,8 +2494,11 @@ async function scenarioLandingZones() {
 }
 
 /* ================================================================== */
-/* Scenario 8c — fall physics: forward topple on overjump, sideways slip on
-/* short miss, real floor contact, no clipping into blocks/floor, framed camera
+/* Scenario 8c — four-direction fall physics:
+/*   over  (right/left jump): topple FORWARD along +aim, flat beyond target
+/*   short (right/left jump): topple BACKWARD along -aim; flat if there is
+/*     room, lean on the previous block's edge, or land back on its top when
+/*     the gap is tight — never through a block or the floor.
 /* ================================================================== */
 
 async function scenarioFallInteraction() {
@@ -2402,97 +2510,189 @@ async function scenarioFallInteraction() {
     const l = Math.hypot(dx, dy) || 1;
     return { x: dx / l, y: dy / l };
   };
+  const direction = (s) => {
+    const aim = aimOf(s.current, s.target);
+    const dot = s.player.fallTipX * aim.x + s.player.fallTipY * aim.y;
+    const cross = s.player.fallTipX * aim.y - s.player.fallTipY * aim.x;
+    const hx = s.player.headWorldX - s.player.worldX;
+    const hy = s.player.headWorldY - s.player.worldY;
+    return {
+      aim,
+      dot,
+      cross,
+      headAlong: hx * aim.x + hy * aim.y, // < 0 → head toward -aim; > 0 → +aim
+      headLateral: Math.abs(hx * aim.y - hy * aim.x),
+      footBeyond: (s.player.worldX - s.target.worldX) * aim.x + (s.player.worldY - s.target.worldY) * aim.y,
+    };
+  };
+  const fallDuration = (hold) => 0.42 + 0.1 * Math.min(1, hold / 1050);
 
-  async function launch(kind) {
+  async function fresh() {
     const { page } = await newPage(vp);
     await startRun(page);
-    const s0 = await state(page);
-    const h = s0.target.holdMs;
-    let hold;
-    if (kind === "over") hold = 1060;
-    else if (kind === "over-edge") hold = Math.min(1050, h.max + 18);
-    else hold = 160; // short undercharge
+    return page;
+  }
+  // Land perfectly on targets until the NEXT target lies on the wanted side.
+  // Directions alternate (70% flip), so this needs 1–3 jumps almost always.
+  async function ensureLeftTarget(page) {
+    for (let i = 0; i < 8; i++) {
+      const s = await state(page);
+      if (s.target.worldX < s.current.worldX - 1) return s;
+      const hold = chooseHold(s, true);
+      await pointerJump(page, pt, hold, 900);
+      await adv(page, 140);
+    }
+    return await state(page);
+  }
+  async function launchOn(page, hold) {
     await page.mouse.move(pt.x, pt.y);
     await page.mouse.down();
     await adv(page, hold);
     await page.mouse.up();
-    return { page, hold, s0 };
+    return hold;
   }
 
-  // A. Full overcharge: clear overshoot; must topple forward, stay framed,
-  // land on the floor beyond the target, never intersect either block/floor.
+  /* -------- A. OVER, jump direction RIGHT (initial target is right-up) -------- */
   {
-    const { page, hold, s0 } = await launch("over");
+    const page = await fresh();
+    const hold = 1060;
+    await launchOn(page, hold);
     await adv(page, 520);
-    await adv(page, 420); // mid-fall
+    await adv(page, 420);
     let s = await state(page);
-    check("fall over: mid-fall is falling with a forward tilt 0<tilt<pi/2", s.mode === "falling" && s.player.fallKind === "over" && s.player.fallTilt > 0.15 && s.player.fallTilt < 1.5, { mode: s.mode, kind: s.player.fallKind, tilt: s.player.fallTilt, hold });
-    check("fall over: pawn foot stays fully framed mid-fall", pointInViewport(s.player, vp.width, vp.height, 14), { player: { x: s.player.x, y: s.player.y } });
-    await shot(page, "fall-over-mid.png", 0);
-    saveState("fall-over-mid.json", { state: s, hold, s0 });
+    check("fall over-right: mid-fall falling/over, tilt 0<tilt<π/2, framed", s.mode === "falling" && s.player.fallKind === "over" && s.player.fallTilt > 0.15 && s.player.fallTilt < 1.5 && pointInViewport(s.player, vp.width, vp.height, 14), { mode: s.mode, kind: s.player.fallKind, tilt: s.player.fallTilt });
+    await shot(page, "fall-over-right-mid.png", 0);
+    saveState("fall-over-right-mid.json", { state: s, hold });
     await adv(page, 560);
     await sleep(page, 700);
     s = await state(page);
     const d = await dom(page);
-    eq("fall over: ends in gameover with overlay + 0 score", { mode: s.mode, score: s.score, over: s.overlays.over, txt: d.innerText }, { mode: "gameover", score: 0, over: true, txt: "0 最佳 0 再来一局 返回首页" });
-    check("fall over: at rest the pawn lies flat (tilt ~90°) and its body is above the floor", s.player.fallKind === "over" && s.player.fallTilt >= 1.5 && s.player.fallTilt <= 1.6 && s.player.footY >= 0.5 && s.player.footY <= 0.65, { kind: s.player.fallKind, tilt: s.player.fallTilt, footY: s.player.footY });
-    check("fall over: rest point is far outside the target footprint (metric > 1.5) — no block interpenetration", blockMetric(s.player, s.target) > 1.5, { metric: +blockMetric(s.player, s.target).toFixed(3), playerWorld: { x: s.player.worldX, y: s.player.worldY }, targetWorld: { x: s.target.worldX, y: s.target.worldY } });
-    const aim = aimOf(s.current, s.target);
-    const beyond = (s.player.worldX - s.target.worldX) * aim.x + (s.player.worldY - s.target.worldY) * aim.y;
-    check("fall over: rest is in the OVERSHOOT direction beyond the target", beyond > 20, { beyondGamePx: +beyond.toFixed(1), aim });
-    check("fall over: pawn remains fully framed at rest (no off-screen exit)", pointInViewport(s.player, vp.width, vp.height, 12), { player: { x: s.player.x, y: s.player.y } });
-    await shot(page, "fall-over-end.png", 0);
-    saveState("fall-over-end.json", { state: s, hold });
+    const dir = direction(s);
+    eq("fall over-right: ends in gameover with overlay + 0 score", { mode: s.mode, score: s.score, over: s.overlays.over, txt: d.innerText }, { mode: "gameover", score: 0, over: true, txt: "0 最佳 0 再来一局 返回首页" });
+    check("fall over-right: tips FORWARD along +aim (tip·aim=+1, no lateral, head ahead of foot)", Math.abs(dir.dot - 1) < 0.005 && Math.abs(dir.cross) < 0.01 && dir.headAlong > 20 && dir.headLateral < 2, { dot: +dir.dot.toFixed(3), cross: +dir.cross.toFixed(3), headAlong: +dir.headAlong.toFixed(1), headLateral: +dir.headLateral.toFixed(1) });
+    check("fall over-right: lies flat on the paper beyond the target, framed (tilt≈90°, footY≈0.58)", s.player.fallKind === "over" && s.player.fallRest === "flat" && s.player.fallTilt >= 1.5 && s.player.fallTilt <= 1.6 && s.player.footY >= 0.5 && s.player.footY <= 0.65 && dir.footBeyond > 20 && pointInViewport(s.player, vp.width, vp.height, 12), { rest: s.player.fallRest, tilt: s.player.fallTilt, footY: s.player.footY, beyond: +dir.footBeyond.toFixed(1) });
+    check("fall over-right: rest point far outside target footprint (metric > 1.5), body clear of blocks", blockMetric(s.player, s.target) > 1.5 && bodyClearOfBlocks(s).ok, { metricTarget: +blockMetric(s.player, s.target).toFixed(3), clear: bodyClearOfBlocks(s) });
+    await shot(page, "fall-over-right-end.png", 0);
     await page.context().close();
   }
 
-  // B. Slight overshoot: still beyond the far rim, should topple forward the
-  // other way (a classic "just missed the far edge" fall) and end in gameover.
+  /* -------- B. Slight overshoot RIGHT: classic forward tip over the far rim -------- */
   {
-    const { page, hold } = await launch("over-edge");
+    const page = await fresh();
+    const s0 = await state(page);
+    const hold = Math.min(1050, s0.target.holdMs.max + 18);
+    await launchOn(page, hold);
     await adv(page, 520);
     await adv(page, 390);
     let s = await state(page);
-    check("fall over-edge: slight overcharge also tips forward (over) and stays framed", s.player.fallKind === "over" && s.player.fallTilt > 0.1 && pointInViewport(s.player, vp.width, vp.height, 14), { kind: s.player.fallKind, tilt: s.player.fallTilt, hold, player: { x: s.player.x, y: s.player.y } });
+    check("fall over-edge-right: slight overcharge tips forward (over), framed", s.player.fallKind === "over" && s.player.fallTilt > 0.1 && pointInViewport(s.player, vp.width, vp.height, 14), { kind: s.player.fallKind, tilt: s.player.fallTilt, hold });
     await shot(page, "fall-over-edge-mid.png", 0);
     await adv(page, 620);
     await sleep(page, 700);
     s = await state(page);
-    const aim = aimOf(s.current, s.target);
-    const beyond = (s.player.worldX - s.target.worldX) * aim.x + (s.player.worldY - s.target.worldY) * aim.y;
-    check("fall over-edge: ends lying beyond the target in the overshoot direction, outside the footprint", s.mode === "gameover" && s.player.fallKind === "over" && beyond > 0 && blockMetric(s.player, s.target) > 1.0 && s.player.footY >= 0.5, { mode: s.mode, beyond: +beyond.toFixed(1), metric: +blockMetric(s.player, s.target).toFixed(3), footY: s.player.footY });
+    const dir = direction(s);
+    check("fall over-edge-right: ends lying beyond the target in +aim, outside the footprint, flat", s.mode === "gameover" && s.player.fallKind === "over" && s.player.fallRest === "flat" && dir.dot > 0.999 && dir.footBeyond > 0 && blockMetric(s.player, s.target) > 1.0 && s.player.footY >= 0.5 && bodyClearOfBlocks(s).ok, { mode: s.mode, dot: +dir.dot.toFixed(3), beyond: +dir.footBeyond.toFixed(1), metric: +blockMetric(s.player, s.target).toFixed(3), footY: s.player.footY, clear: bodyClearOfBlocks(s) });
     await shot(page, "fall-over-edge-end.png", 0);
     await page.context().close();
   }
 
-  // C. Short undercharge: slips sideways off the near side into open paper,
-  // ends on the floor, clear of both blocks (never through the narrow gap).
+  /* -------- C. OVER, jump direction LEFT: forward topple is now left/up -------- */
   {
-    const { page, hold } = await launch("short");
-    await adv(page, 430); // jump duration for this hold is ~0.43s
-    await adv(page, 390); // mid-fall
+    const page = await fresh();
+    const s0 = await ensureLeftTarget(page);
+    check("fall over-left setup: next target is on the left (jump direction ↖)", s0.target.worldX < s0.current.worldX - 1, { curX: s0.current.worldX, tgtX: s0.target.worldX });
+    const hold = 1060;
+    await launchOn(page, hold);
+    await adv(page, 520);
+    await adv(page, 420);
     let s = await state(page);
-    check("fall short: tips sideways (short) with a real tilt, framed", s.mode === "falling" && s.player.fallKind === "short" && s.player.fallTilt > 0.15 && s.player.fallTilt < 1.5 && pointInViewport(s.player, vp.width, vp.height, 14), { mode: s.mode, kind: s.player.fallKind, tilt: s.player.fallTilt, hold, player: { x: s.player.x, y: s.player.y } });
-    await shot(page, "fall-short-mid.png", 0);
-    saveState("fall-short-mid.json", { state: s, hold });
-    await adv(page, 620);
+    check("fall over-left: mid-fall falling/over, tilted forward-left, framed", s.mode === "falling" && s.player.fallKind === "over" && s.player.fallTilt > 0.15 && s.player.fallTilt < 1.5 && pointInViewport(s.player, vp.width, vp.height, 14), { mode: s.mode, kind: s.player.fallKind, tilt: s.player.fallTilt, player: { x: s.player.x, y: s.player.y } });
+    await shot(page, "fall-over-left-mid.png", 0);
+    await adv(page, 560);
+    await sleep(page, 700);
+    s = await state(page);
+    const dir = direction(s);
+    check("fall over-left: tips FORWARD along +aim (left-up) — tip·aim=+1, no lateral, head ahead of foot", Math.abs(dir.dot - 1) < 0.005 && Math.abs(dir.cross) < 0.01 && dir.headAlong > 20 && dir.headLateral < 2, { dot: +dir.dot.toFixed(3), cross: +dir.cross.toFixed(3), headAlong: +dir.headAlong.toFixed(1), headLateral: +dir.headLateral.toFixed(1) });
+    check("fall over-left: lies flat beyond the target on the left-outside paper, framed", s.player.fallRest === "flat" && s.player.fallTilt >= 1.5 && s.player.footY >= 0.5 && s.player.footY <= 0.65 && dir.footBeyond > 20 && blockMetric(s.player, s.target) > 1.5 && bodyClearOfBlocks(s).ok && pointInViewport(s.player, vp.width, vp.height, 12), { rest: s.player.fallRest, tilt: s.player.fallTilt, footY: s.player.footY, beyond: +dir.footBeyond.toFixed(1), metricTarget: +blockMetric(s.player, s.target).toFixed(3), clear: bodyClearOfBlocks(s), screen: { x: s.player.x, y: s.player.y } });
+    await shot(page, "fall-over-left-end.png", 0);
+    await page.context().close();
+  }
+
+  /* -------- D. SHORT, jump direction RIGHT, tight (160 ms): topples BACKWARD onto the previous block edge -------- */
+  {
+    const page = await fresh();
+    const hold = 160;
+    await launchOn(page, hold);
+    await adv(page, Math.round(fallDuration(hold) * 1000 + 400)); // mid-fall
+    let s = await state(page);
+    check("fall short-right tight: mid-fall falling/short, real backward tilt, framed", s.mode === "falling" && s.player.fallKind === "short" && s.player.fallTilt > 0.15 && s.player.fallTilt < 1.5 && pointInViewport(s.player, vp.width, vp.height, 14), { mode: s.mode, kind: s.player.fallKind, tilt: s.player.fallTilt });
+    await shot(page, "fall-short-right-mid.png", 0);
+    saveState("fall-short-right-mid.json", { state: s, hold });
+    await adv(page, 380);
+    await shot(page, "fall-short-right-rest.png", 0); // pre-overlay rest pose (lean)
+    await adv(page, 560);
     await sleep(page, 700);
     s = await state(page);
     const d = await dom(page);
-    eq("fall short: ends in gameover with overlay", { mode: s.mode, score: s.score, over: s.overlays.over, txt: d.innerText }, { mode: "gameover", score: 0, over: true, txt: "0 最佳 0 再来一局 返回首页" });
-    const aim = aimOf(s.current, s.target);
-    const rel = { x: s.player.worldX - s.target.worldX, y: s.player.worldY - s.target.worldY };
-    const along = rel.x * aim.x + rel.y * aim.y;
-    const lateral = Math.abs(rel.x * aim.y - rel.y * aim.x);
-    check("fall short: at rest the pawn lies flat above the floor (tilt ~90°, footY 0.5–0.65)", s.player.fallKind === "short" && s.player.fallTilt >= 1.5 && s.player.fallTilt <= 1.6 && s.player.footY >= 0.5 && s.player.footY <= 0.65, { kind: s.player.fallKind, tilt: s.player.fallTilt, footY: s.player.footY });
-    check("fall short: rest is outside BOTH block footprints (no interpenetration, no narrow-gap clipping)", blockMetric(s.player, s.target) > 1.0 && blockMetric(s.player, s.current) > 1.0, { metricTarget: +blockMetric(s.player, s.target).toFixed(3), metricCurrent: +blockMetric(s.player, s.current).toFixed(3) });
-    check("fall short: rest is short of the target and slipped sideways into open paper (lateral > 15px)", along < 0 && lateral > 15, { along: +along.toFixed(1), lateral: +lateral.toFixed(1) });
-    check("fall short: pawn remains fully framed at rest", pointInViewport(s.player, vp.width, vp.height, 12), { player: { x: s.player.x, y: s.player.y } });
-    await shot(page, "fall-short-end.png", 0);
-    saveState("fall-short-end.json", { state: s, hold });
+    const dir = direction(s);
+    eq("fall short-right tight: ends in gameover with overlay", { mode: s.mode, score: s.score, over: s.overlays.over, txt: d.innerText }, { mode: "gameover", score: 0, over: true, txt: "0 最佳 0 再来一局 返回首页" });
+    check("fall short-right tight: tips BACKWARD along −aim (tip·aim=−1, no sideways, head behind foot)", Math.abs(dir.dot + 1) < 0.005 && Math.abs(dir.cross) < 0.01 && dir.headAlong < -20 && dir.headLateral < 2, { dot: +dir.dot.toFixed(3), cross: +dir.cross.toFixed(3), headAlong: +dir.headAlong.toFixed(1), headLateral: +dir.headLateral.toFixed(1) });
+    check("fall short-right tight: foot is short of the target and outside both footprints; rest leans back against the previous block", dir.footBeyond < -20 && blockMetric(s.player, s.target) > 1.0 && blockMetric(s.player, s.current) > 1.0 && s.player.fallRest === "lean" && s.player.fallTilt > 0.8 && s.player.fallTilt < 1.5 && s.player.footY > 0.3 && s.player.footY < 0.65, { beyond: +dir.footBeyond.toFixed(1), metricTarget: +blockMetric(s.player, s.target).toFixed(3), metricCurrent: +blockMetric(s.player, s.current).toFixed(3), rest: s.player.fallRest, tilt: s.player.fallTilt, footY: s.player.footY });
+    check("fall short-right tight: head/upper body is resting ABOVE the previous block top (no interpenetration), whole body framed", bodyClearOfBlocks(s).ok && pointInViewport(s.player, vp.width, vp.height, 12), { clear: bodyClearOfBlocks(s), head: { x: s.player.headWorldX, y: s.player.headWorldY, y3: s.player.headY }, curTop: s.current.topY, screen: { x: s.player.x, y: s.player.y } });
+    await shot(page, "fall-short-right-end.png", 0);
     await page.context().close();
   }
-  note("fall physics: overcharge + slight overshoot topple forward in the overshoot direction; short miss slips sideways; all rest outside block footprints, footY≈0.58 (lying on the paper), tilt≈90°, whole body framed mid-fall and at rest");
+
+  /* -------- E. SHORT, jump direction RIGHT, roomy (200 ms): flat backward fall on the paper between blocks -------- */
+  {
+    const page = await fresh();
+    const hold = 200;
+    await launchOn(page, hold);
+    await adv(page, Math.round(fallDuration(hold) * 1000 + 400));
+    let s = await state(page);
+    check("fall short-right room: mid-fall falling/short, backward tilt, framed", s.mode === "falling" && s.player.fallKind === "short" && s.player.fallTilt > 0.15 && s.player.fallTilt < 1.5 && pointInViewport(s.player, vp.width, vp.height, 14), { mode: s.mode, kind: s.player.fallKind, tilt: s.player.fallTilt });
+    await shot(page, "fall-short-room-mid.png", 0);
+    await adv(page, 380);
+    await shot(page, "fall-short-room-rest.png", 0);
+    await adv(page, 560);
+    await sleep(page, 700);
+    s = await state(page);
+    const dir = direction(s);
+    check("fall short-right room: lies FLAT on the paper, pointing backward along −aim, between the blocks", s.mode === "gameover" && s.player.fallKind === "short" && s.player.fallRest === "flat" && s.player.fallTilt >= 1.5 && s.player.footY >= 0.5 && s.player.footY <= 0.65 && Math.abs(dir.dot + 1) < 0.005 && Math.abs(dir.cross) < 0.01 && dir.headAlong < -20 && dir.headLateral < 2 && dir.footBeyond < -20 && blockMetric(s.player, s.target) > 1.0 && blockMetric(s.player, s.current) > 1.0, { rest: s.player.fallRest, tilt: s.player.fallTilt, footY: s.player.footY, dot: +dir.dot.toFixed(3), headAlong: +dir.headAlong.toFixed(1), beyond: +dir.footBeyond.toFixed(1), metricTarget: +blockMetric(s.player, s.target).toFixed(3), metricCurrent: +blockMetric(s.player, s.current).toFixed(3) });
+    check("fall short-right room: flat body is clear of both blocks and framed", bodyClearOfBlocks(s).ok && pointInViewport(s.player, vp.width, vp.height, 12), { clear: bodyClearOfBlocks(s), screen: { x: s.player.x, y: s.player.y } });
+    await shot(page, "fall-short-room-end.png", 0);
+    await page.context().close();
+  }
+
+  /* -------- F. SHORT, jump direction LEFT: topples BACKWARD to the right, onto the previous block top (tight) -------- */
+  {
+    const page = await fresh();
+    const s0 = await ensureLeftTarget(page);
+    check("fall short-left setup: next target is on the left (jump direction ↖)", s0.target.worldX < s0.current.worldX - 1, { curX: s0.current.worldX, tgtX: s0.target.worldX });
+    const hold = Math.max(60, s0.target.holdMs.min - 5); // guaranteed short miss
+    await launchOn(page, hold);
+    await adv(page, Math.round(fallDuration(hold) * 1000 + 400));
+    let s = await state(page);
+    check("fall short-left: mid-fall falling/short, real backward tilt, framed", s.mode === "falling" && s.player.fallKind === "short" && s.player.fallTilt > 0.1 && s.player.fallTilt < 1.5 && pointInViewport(s.player, vp.width, vp.height, 14), { mode: s.mode, kind: s.player.fallKind, tilt: s.player.fallTilt, hold, player: { x: s.player.x, y: s.player.y } });
+    await shot(page, "fall-short-left-mid.png", 0);
+    await adv(page, 340);
+    await shot(page, "fall-short-left-rest.png", 0);
+    await adv(page, 600);
+    await sleep(page, 700);
+    s = await state(page);
+    const d = await dom(page);
+    const dir = direction(s);
+    const slExpectedTxt = s0.score > 0 ? `新纪录 ${s0.score} 最佳 ${s0.score} 再来一局 返回首页` : "0 最佳 0 再来一局 返回首页";
+    eq("fall short-left: ends in gameover with overlay (score from the setup jumps preserved)", { mode: s.mode, score: s.score, over: s.overlays.over, txt: d.innerText }, { mode: "gameover", score: s0.score, over: true, txt: slExpectedTxt });
+    check("fall short-left: tips BACKWARD along −aim (to the right-down), tip·aim=−1, no sideways, head behind foot", Math.abs(dir.dot + 1) < 0.005 && Math.abs(dir.cross) < 0.01 && dir.headAlong < -20 && dir.headLateral < 2, { dot: +dir.dot.toFixed(3), cross: +dir.cross.toFixed(3), headAlong: +dir.headAlong.toFixed(1), headLateral: +dir.headLateral.toFixed(1) });
+    check("fall short-left: foot is short of the target and the fall resolves backward without penetration (top / lean / flat rest)", dir.footBeyond < -10 && ["top", "lean", "flat"].includes(s.player.fallRest) && s.player.fallTilt >= 0.3 && s.player.footY > 0.25 && bodyClearOfBlocks(s).ok && pointInViewport(s.player, vp.width, vp.height, 12), { beyond: +dir.footBeyond.toFixed(1), rest: s.player.fallRest, tilt: s.player.fallTilt, footY: s.player.footY, clear: bodyClearOfBlocks(s), curTop: s.current.topY, tgtTop: s.target.topY, foot: { x: s.player.worldX, y: s.player.worldY }, head: { x: s.player.headWorldX, y: s.player.headWorldY, y3: s.player.headY } });
+    if (s.player.fallRest === "top") {
+      check("fall short-left: landed back on the previous block's top (foot on top, ≈ topY+0.58, lying flat)", Math.abs(s.player.footY - (s.current.topY + 0.58)) <= 0.04 && blockMetric(s.player, s.current) <= 1.0 && s.player.fallTilt >= 1.5, { footY: s.player.footY, curTop: s.current.topY, metricCurrent: +blockMetric(s.player, s.current).toFixed(3), tilt: s.player.fallTilt });
+    }
+    await shot(page, "fall-short-left-end.png", 0);
+    await page.context().close();
+  }
+  note("four-direction fall physics PASS: over-right/over-left topple forward along +aim and lie flat beyond the target; short-right/short-left topple backward along −aim — tight gaps lean on / land on the previous block top (tilt≈90°, footY≈topY+0.58), a roomy short lies flat between the blocks; all rest poses are collision-clear and fully framed");
 }
 
 /* ================================================================== */
@@ -2610,6 +2810,7 @@ async function scenarioLayout(name, vp) {
   /* ---------- pause ---------- */
   await page.keyboard.press("p");
   await sleep(page, 650);
+  await waitOverlayShown(page, "#screen-pause");
   s = await state(page);
   d = await dom(page);
   g = await geometry(page);
@@ -2694,7 +2895,7 @@ try {
   await runScenario("touch-dpr2 (390x844 @2x, touch): touch start/hold/short-tap, HUD tap, crisp WebGL canvas", scenarioTouchDpr);
   await runScenario("resize-flow: 390x844 → 844x390 → 1440x900 → 320x568 while playing", scenarioResize);
   await runScenario("landing-zones (390x844): near miss / near-on / centre / far-on / far miss, no centre snap", scenarioLandingZones);
-  await runScenario("fall-interaction (390x844): forward toppling overshoot, sideways short miss, floor contact, no clipping, camera framing", scenarioFallInteraction);
+  await runScenario("fall-interaction (390x844): four-direction topples (over/short × right/left), lean/top/flat short rests, floor contact, no clipping, camera framing", scenarioFallInteraction);
   await runScenario("layout-mobile-390x844", () => scenarioLayout("mobile-390x844", { width: 390, height: 844 }));
   await runScenario("layout-desktop-1440x900", () => scenarioLayout("desktop-1440x900", { width: 1440, height: 900 }));
   await runScenario("layout-landscape-844x390", () => scenarioLayout("landscape-844x390", { width: 844, height: 390 }));

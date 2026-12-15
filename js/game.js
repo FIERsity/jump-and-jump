@@ -89,6 +89,19 @@
   const FALL_IMPACT_AT = 0.8;     // fraction of FALL_TIME when dust/first contact fire
   const OVER_INPUT_DELAY = 0.3;
 
+  // Fall geometry (3D world units). The pawn is a lathe body ~1.85 units tall
+  // with a 0.52 base radius; collision uses a stack of tilted discs sampled
+  // along the body so short backward falls can lean on the previous block
+  // without ever cutting into it.
+  const KM = (window.JumpSceneConstants && window.JumpSceneConstants.KM) || 0.033;
+  const FALL_PAWN_LEN = (((window.JumpModels && window.JumpModels.PAWN_HEIGHT) || 1.62) * 1.14);
+  const FALL_PAWN_R = 0.52;
+  const FALL_PROFILE = [
+    [0.00, 0.50], [0.15, 0.52], [0.30, 0.44], [0.45, 0.36], [0.60, 0.29],
+    [0.75, 0.24], [0.90, 0.22], [1.05, 0.22], [1.19, 0.28], [1.35, 0.36],
+    [1.46, 0.39], [1.60, 0.34], [1.75, 0.22], [1.84, 0.08],
+  ];
+
   const STORAGE = {
     best: 'jumpjump.best.v1',
     muted: 'jumpjump.muted.v1',
@@ -833,45 +846,214 @@
     sfx('playJump', power);
   }
 
+  // Top-face support extent along a ground direction, in game px.
+  function footprintExtentPx(block, ux, uy) {
+    if (!block || !(block.r > 0)) return 0;
+    if (block.shape === 'cylinder') {
+      return 1 / Math.max(1e-6, Math.hypot(ux / block.r, uy / (block.r * 0.5)));
+    }
+    return 1 / Math.max(1e-6, Math.abs(ux) / block.r + Math.abs(uy) / (block.r * 0.5));
+  }
+
+  // Does the tilted pawn (a stack of discs along its lathe profile) cut into
+  // an axis-aligned block rectangle in the (s, height) plane? s is the jump
+  // axis, positive toward the target; the pawn leans backward: axis direction
+  // in (s, y) is (-sinθ, +cosθ). Returns true on any overlap.
+  function fallDiscHitsRect(sFoot, yFoot, theta, rect) {
+    const sinT = Math.sin(theta);
+    const cosT = Math.cos(theta);
+    for (let i = 0; i < FALL_PROFILE.length; i++) {
+      const h = FALL_PROFILE[i][0];
+      const rad = FALL_PROFILE[i][1];
+      const ax = sFoot - h * sinT;
+      const ay = yFoot + h * cosT;
+      for (let k = -2; k <= 2; k++) {
+        const t = k / 2;
+        const px = ax + t * rad * cosT;
+        const py = ay + t * rad * sinT;
+        if (px > rect.s0 + 0.002 && px < rect.s1 - 0.002 && py > 0.004 && py < rect.y1 - 0.002) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  // Short miss: topple BACKWARD along -aim (toward the previous block).
+  // The true landing point q may be too close to either block for the body to
+  // lie freely. Search the foot position (drift is backward only, clamped to
+  // clear the current block) and the maximum rest tilt whose whole fall path
+  // is collision-free against both blocks in the side-view disc model.
+  //   - gap / geometry allows 90° → flat backward fall on the paper;
+  //   - otherwise → lean back against the current block ("lean"), head above
+  //     its top or against its far face, never inside.
+  function solveShortFall(cur, target, aimX, aimY, qS3, startTopY) {
+    const eCur = footprintExtentPx(cur, aimX, aimY) * KM;
+    const eTgt = footprintExtentPx(target, aimX, aimY) * KM;
+    const sT = ((target.x - cur.x) * aimX + (target.y - cur.y) * aimY) * KM;
+    const curRect = { s0: -eCur, s1: eCur, y1: cur.topY ?? BLOCK_TOP };
+    const tgtRect = { s0: sT - eTgt, s1: sT + eTgt, y1: target.topY ?? BLOCK_TOP };
+    // Start point: never let the upright body be embedded in the current
+    // block's far face if the landing point was extremely short.
+    const fMin = eCur + FALL_PAWN_R + 0.02;
+    const qStart = Math.max(qS3, fMin);
+    const EASES = 8;
+    let best = null;
+    for (let i = 0; i <= 14; i++) {
+      const f = qStart - (qStart - fMin) * (i / 14);
+      let foundDeg = -1;
+      for (let deg = 90; deg >= 8; deg -= 0.5) {
+        let ok = true;
+        for (let k = 0; k <= EASES; k++) {
+          const p = k / EASES;
+          const e = 1 - Math.pow(1 - p, 3);
+          const sAt = qStart + (f - qStart) * e;
+          const th = (deg * Math.PI) / 180 * Math.pow(p, 1.35);
+          const yAt = FALL_LIFT_R * Math.sin(th) + startTopY * Math.pow(1 - p, 1.5);
+          if (fallDiscHitsRect(sAt, yAt, th, curRect) || fallDiscHitsRect(sAt, yAt, th, tgtRect)) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) { foundDeg = deg; break; }
+      }
+      if (foundDeg >= 0) {
+        const cand = { f, deg: foundDeg };
+        if (
+          !best ||
+          cand.deg > best.deg + 0.25 ||
+          (Math.abs(cand.deg - best.deg) <= 0.25 && Math.abs(cand.f - qS3) < Math.abs(best.f - qS3) - 0.01)
+        ) {
+          best = cand;
+        }
+      }
+    }
+    if (!best) best = { f: fMin, deg: 8 }; // extremely tight wedge: stay nearly upright, clear current face
+    const floorTilt = (best.deg * Math.PI) / 180;
+    const floorKind = best.deg >= 89.5 ? 'flat' : 'lean';
+
+    // When a floor fall would be stopped early (or wedged) by the previous
+    // block, let the backward momentum carry the pawn ONTO the previous
+    // block's top: it falls back, catches the far edge and ends lying across
+    // the block top, still pointing along -aim. This is the natural "fell
+    // back onto the step behind me" resolution, and is guaranteed clear of
+    // both blocks by the same disc-stack path check.
+    if (floorTilt < 1.0) {
+      const topS = Math.max(-eCur + 0.08, eCur - 0.04);
+      const topFootY = (cur.topY ?? BLOCK_TOP) + FALL_LIFT_R;
+      const inOut = (p) => 0.5 - 0.5 * Math.cos(Math.PI * p);
+      const arcs = [0.14, 0.24, 0.36, 0.48];
+      for (let ai = 0; ai < arcs.length; ai++) {
+        const arc = arcs[ai];
+        let clear = true;
+        for (let k = 0; k <= 16; k++) {
+          const p = k / 16;
+          const e = inOut(p);
+          const sAt = qStart + (topS - qStart) * e;
+          const th = (Math.PI / 2) * e;
+          const yAt = startTopY + (topFootY - startTopY) * e + arc * Math.sin(Math.PI * p);
+          if (fallDiscHitsRect(sAt, yAt, th, curRect) || fallDiscHitsRect(sAt, yAt, th, tgtRect)) {
+            clear = false;
+            break;
+          }
+        }
+        if (clear) {
+          return {
+            qStart,
+            restS: topS,
+            restTilt: Math.PI / 2,
+            restKind: 'top',
+            topArc: arc,
+            restFootY: topFootY,
+            floorTilt,
+          };
+        }
+      }
+    }
+    return {
+      qStart,
+      restS: best.f,
+      restTilt: floorTilt,
+      restKind: floorKind,
+      topArc: 0,
+      restFootY: null,
+      floorTilt,
+    };
+  }
+
   function startFall(j) {
     state.combo = 0;
+    const cur = platforms[currentIndex];
     const target = j.target;
     const aimX = j.aimX ?? 0;
     const aimY = j.aimY ?? 0;
     const signed = (j.endX - target.x) * aimX + (j.endY - target.y) * aimY;
     const overshoot = signed > 0;
-    let tipX;
-    let tipY;
+    const startTopY = target.topY ?? BLOCK_TOP;
+
     if (overshoot) {
-      // Topple forward, continuing past the target in the overshoot direction.
-      tipX = aimX;
-      tipY = aimY;
+      // Overshoot (both forward directions): topple FORWARD along +aim,
+      // continuing beyond the target in the direction of the jump.
+      const drift = rand(26, 34);
+      const x0 = j.endX;
+      const y0 = j.endY;
+      fall = {
+        kind: 'over',
+        restKind: 'flat',
+        restTilt: Math.PI / 2,
+        x0,
+        y0,
+        restX: x0 + aimX * drift,
+        restY: y0 + aimY * drift,
+        x: x0,
+        y: y0,
+        t: 0,
+        tipX: aimX,
+        tipY: aimY,
+        drift,
+        startS: 0,
+        restS: 0,
+        startTopY,
+        curTop: cur ? (cur.topY ?? BLOCK_TOP) : BLOCK_TOP,
+        dir: j.dir,
+        targetR: target.r,
+        impact: false,
+      };
     } else {
-      // Short of the target: slip sideways away from the target's near edge
-      // into open paper (never down through a narrow gap between two blocks).
-      // game +x maps to screen right, so -dir is the side away from the target.
-      let lx = -aimY;
-      let ly = aimX;
-      if (lx * j.dir > 0) { lx = -lx; ly = -ly; }
-      tipX = lx;
-      tipY = ly;
+      // Short of the target (both forward directions): topple BACKWARD along
+      // -aim (toward the way we came), with collision-safe drift / lean.
+      const qS3 = cur ? ((j.endX - cur.x) * aimX + (j.endY - cur.y) * aimY) * KM : 0;
+      const solved = solveShortFall(cur, target, aimX, aimY, qS3, startTopY);
+      const c = cur || { x: 0, y: 0 };
+      const x0 = c.x + aimX * (solved.qStart / KM);
+      const y0 = c.y + aimY * (solved.qStart / KM);
+      const restX = c.x + aimX * (solved.restS / KM);
+      const restY = c.y + aimY * (solved.restS / KM);
+      fall = {
+        kind: 'short',
+        restKind: solved.restKind,
+        restTilt: solved.restTilt,
+        topArc: solved.topArc || 0,
+        restFootY: solved.restFootY,
+        x0,
+        y0,
+        restX,
+        restY,
+        x: x0,
+        y: y0,
+        t: 0,
+        tipX: -aimX,
+        tipY: -aimY,
+        drift: solved.qStart - solved.restS,
+        startS: solved.qStart,
+        restS: solved.restS,
+        startTopY,
+        curTop: cur ? (cur.topY ?? BLOCK_TOP) : BLOCK_TOP,
+        dir: j.dir,
+        targetR: target.r,
+        impact: false,
+      };
     }
-    const drift = overshoot ? rand(26, 34) : rand(34, 44);
-    fall = {
-      kind: overshoot ? 'over' : 'short',
-      x0: j.endX,
-      y0: j.endY,
-      x: j.endX,
-      y: j.endY,
-      t: 0,
-      tipX,
-      tipY,
-      drift,
-      startTopY: target.topY ?? BLOCK_TOP,
-      dir: j.dir,
-      targetR: target.r,
-      impact: false,
-    };
     jump = null;
     setMode('falling');
     if (scene && !sceneFailed) scene.triggerFail({ x: j.endX, y: j.endY });
@@ -1004,11 +1186,11 @@
       fall.t += dt;
       if (!fall.impact && fall.t >= FALL_TIME * FALL_IMPACT_AT) {
         fall.impact = true;
-        // Dust, paper ring and a tiny settle-shake where the body meets paper.
-        const restX = fall.x0 + fall.tipX * fall.drift;
-        const restY = fall.y0 + fall.tipY * fall.drift;
-        if (scene && !sceneFailed) scene.triggerFallImpact({ x: restX, y: restY });
-        if (fall.kind === 'over') haptic(10);
+        // Dust, paper ring and a tiny settle-shake where the body meets paper
+        // (or the top of the previous block for a short fall that lands on it).
+        const impactTop = fall.restKind === 'top' ? (fall.curTop ?? 0) : 0;
+        if (scene && !sceneFailed) scene.triggerFallImpact({ x: fall.restX, y: fall.restY, topY: impactTop });
+        if (fall.kind === 'over' || fall.restKind === 'top') haptic(10);
       }
       if (fall.t >= FALL_TIME) finishRun();
     }
@@ -1032,6 +1214,7 @@
     let fallTipX;
     let fallTipY;
     let fallKind = null;
+    let fallRest = null;
 
     if (fall && (mode === 'falling' || mode === 'gameover')) {
       // A real topple, parameterised on the game clock (frame-exact in QA).
@@ -1041,17 +1224,34 @@
       // tip direction: forward for overshoots, sideways away from target for
       // short misses (never through a block or into a too-narrow gap).
       const p = clamp(fall.t / FALL_TIME, 0, 1);
-      const driftE = 1 - Math.pow(1 - p, 3);
-      x = fall.x0 + fall.tipX * fall.drift * driftE;
-      y = fall.y0 + fall.tipY * fall.drift * driftE;
-      const theta = (Math.PI / 2) * Math.pow(p, 1.35);
-      const lift = FALL_LIFT_R * Math.sin(theta) + fall.startTopY * Math.pow(1 - p, 1.5);
-      footY = lift;
-      fallTilt = theta;
-      fallTipX = fall.tipX;
-      fallTipY = fall.tipY;
-      fallKind = fall.kind;
-      air = (footY - curTop) / AIR_SCALE;
+      if (fall.restKind === 'top') {
+        // Short fall carried back onto the previous block's top: a smooth
+        // backward arc (up over the far edge, then lying across the top).
+        const e = 0.5 - 0.5 * Math.cos(Math.PI * p);
+        x = fall.x0 + (fall.restX - fall.x0) * e;
+        y = fall.y0 + (fall.restY - fall.y0) * e;
+        const theta = (Math.PI / 2) * e;
+        footY = fall.startTopY + (fall.restFootY - fall.startTopY) * e + fall.topArc * Math.sin(Math.PI * p);
+        fallTilt = theta;
+        fallTipX = fall.tipX;
+        fallTipY = fall.tipY;
+        fallKind = fall.kind;
+        fallRest = 'top';
+        air = (footY - curTop) / AIR_SCALE;
+      } else {
+        const driftE = 1 - Math.pow(1 - p, 3);
+        x = fall.x0 + (fall.restX - fall.x0) * driftE;
+        y = fall.y0 + (fall.restY - fall.y0) * driftE;
+        const theta = fall.restTilt * Math.pow(p, 1.35);
+        const lift = FALL_LIFT_R * Math.sin(theta) + fall.startTopY * Math.pow(1 - p, 1.5);
+        footY = lift;
+        fallTilt = theta;
+        fallTipX = fall.tipX;
+        fallTipY = fall.tipY;
+        fallKind = fall.kind;
+        fallRest = fall.restKind;
+        air = (footY - curTop) / AIR_SCALE;
+      }
     } else if (mode === 'jumping' && jump) {
       const p = clamp(jump.t / jump.duration, 0, 1);
       x = lerp(jump.startX, jump.endX, p);
@@ -1101,6 +1301,7 @@
       fallTipX,
       fallTipY,
       fallKind,
+      fallRest,
     };
   }
 
@@ -1441,6 +1642,16 @@
     const tgt3 = target ? screenOf(target.x, target.y, target.topY ?? BLOCK_TOP) : null;
     const foot = screenOf(pose.x, pose.y, pose.footY);
     const holds = target ? computeHolds(player, target) : null;
+    // Fall/pose body axis: true head position (world game px + 3D height) and
+    // the topple direction, so tests can verify all four fall directions and
+    // collision clearance independently of the animation internals.
+    const poseTilt = typeof pose.fallTilt === 'number' ? pose.fallTilt : 0;
+    const poseTipX = typeof pose.fallTipX === 'number' ? pose.fallTipX : 0;
+    const poseTipY = typeof pose.fallTipY === 'number' ? pose.fallTipY : 0;
+    const headSpanGame = (FALL_PAWN_LEN * Math.sin(poseTilt)) / KM;
+    const headWorldX = pose.x + poseTipX * headSpanGame;
+    const headWorldY = pose.y + poseTipY * headSpanGame;
+    const headY = pose.footY + FALL_PAWN_LEN * Math.cos(poseTilt);
 
     const payload = {
       coordinateSystem: 'CSS pixels; origin top-left; +x right; +y down',
@@ -1460,8 +1671,14 @@
         footY: r2(pose.footY),
         worldX: r1(pose.x),
         worldY: r1(pose.y),
+        headWorldX: r1(headWorldX),
+        headWorldY: r1(headWorldY),
+        headY: r2(headY),
         fallKind: pose.fallKind || null,
+        fallRest: pose.fallRest || null,
         fallTilt: typeof pose.fallTilt === 'number' ? r2(pose.fallTilt) : null,
+        fallTipX: r3(poseTipX),
+        fallTipY: r3(poseTipY),
       },
       current: cur
         ? {
@@ -1535,6 +1752,8 @@
         landingPreserved: true,
         fallTime: FALL_TIME,
         fallLiftRadius: FALL_LIFT_R,
+        fallPawnLength: r3(FALL_PAWN_LEN),
+        fallPawnRadius: FALL_PAWN_R,
         heightRanges: HEIGHT_RANGES,
         initialCurrentTop: INITIAL_CURRENT_TOP,
         initialTargetTop: INITIAL_TARGET_TOP,

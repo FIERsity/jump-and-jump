@@ -14,7 +14,7 @@
  *   triggerLanding({ x, y, r, perfect, special, gain, tag, topY })
  *   triggerHop({ x, y, r, topY })
  *   triggerFail({ x, y })
- *   triggerFallImpact({ x, y })
+ *   triggerFallImpact({ x, y, topY })
  *   snap()              // snap camera on next update
  *   clearTransient()
  *   fallbackMessage()   // minimal message if WebGL is unavailable
@@ -1028,9 +1028,11 @@
       this.shake = { t: 0.32, dur: 0.32, amp: 0.05 };
     }
 
-    // Soft dust + paper ring when the fallen pawn settles on the floor.
-    triggerFallImpact({ x, y }) {
+    // Soft dust + paper ring when the fallen pawn settles on the floor, or on
+    // the top of the previous block when a short fall lands back on it.
+    triggerFallImpact({ x, y, topY = 0 }) {
       if (this.failed) return;
+      const base = typeof topY === 'number' ? topY : 0;
       this._spawnRing({
         x,
         y,
@@ -1040,9 +1042,9 @@
         r1: 1.55,
         life: 0.5,
         width: 0.8,
-        y3: 0.016,
+        y3: base + 0.016,
       });
-      this._spawnParticles(this.project(x, y, 0.07), 5, {
+      this._spawnParticles(this.project(x, y, base + 0.07), 5, {
         spread: 40,
         up: [8, 26],
         gravity: 45,
