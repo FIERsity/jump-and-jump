@@ -1,0 +1,5 @@
+node_modules/
+output/
+scratch/
+.DS_Store
+*.log

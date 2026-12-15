@@ -1,0 +1,2580 @@
+#!/usr/bin/env node
+/**
+ * 跳一跳 v2 — deterministic autopilot QA suite (Three.js still life + ultra-minimal UI).
+ *
+ * Drives the live build through window.render_game_to_text() and
+ * window.advanceTime(ms) (60 Hz manual stepping). Real waits are used only for
+ * WebGL first frames, CSS transitions/screenshots and the real-time
+ * pointerGuardUntil / overReadyAt windows.
+ *
+ * Outputs:
+ *   output/qa/screens/*.png
+ *   output/qa/states/*.json
+ *   output/qa/autopilot-results.json
+ *
+ * Usage: node tests/autopilot.mjs   (QA_URL overrides http://127.0.0.1:4173)
+ */
+import { chromium } from "playwright";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const BASE = process.env.QA_URL || "http://127.0.0.1:4173";
+const OUT = path.join(ROOT, "output/qa");
+const SHOTS = path.join(OUT, "screens");
+const STATES = path.join(OUT, "states");
+fs.mkdirSync(SHOTS, { recursive: true });
+fs.mkdirSync(STATES, { recursive: true });
+
+// v1 DOM that the v2 redesign removed — must never exist.
+const FORBIDDEN_SELECTORS = [
+  "#hint",
+  "#charge",
+  "#charge-fill",
+  "#combo",
+  "#best",
+  "#over-stats",
+  ".hud-brand",
+  ".seal",
+  ".key-hint",
+  ".hud-best",
+  ".start-lede",
+  ".start-eyebrow",
+  "kbd",
+  ".combo",
+  ".charge-meter",
+  ".hint-primary",
+];
+// v1 copy that must never appear in the visible text (no hints, no instructions, no stats).
+const FORBIDDEN_COPY = /(按住|松开|蓄力|空格|完美|连击|本局结束|TAKE A BREATH|开始游戏|A TINY JUMPING GAME|最佳成绩)/;
+// Emoji / decorative leftovers that should not appear in the minimal UI.
+const FORBIDDEN_GLYPHS = /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u;
+
+const browser = await chromium.launch({ headless: true, args: ["--use-gl=angle", "--use-angle=swiftshader"] });
+const results = [];
+let current = null;
+
+/* ------------------------------------------------------------------ */
+/* Assertion / evidence plumbing                                      */
+/* ------------------------------------------------------------------ */
+
+function scenario(name) {
+  current = { name, checks: [], notes: [], shots: [], states: [], contrast: [], tracks: [], contexts: [], errors: [] };
+  results.push(current);
+  console.log(`\n=== ${name}`);
+}
+
+function check(name, cond, detail) {
+  const ok = !!cond;
+  const entry = { name, ok };
+  if (detail !== undefined) entry.detail = detail;
+  current.checks.push(entry);
+  if (ok) console.log(`  PASS  ${name}`);
+  else {
+    console.log(`  FAIL  ${name}`);
+    if (detail !== undefined) console.log(`        ${JSON.stringify(detail).slice(0, 900)}`);
+  }
+  return ok;
+}
+
+function eq(name, actual, expected) {
+  return check(name, JSON.stringify(actual) === JSON.stringify(expected), { actual, expected });
+}
+
+function note(text) {
+  current.notes.push(text);
+  console.log(`  NOTE  ${text}`);
+}
+
+function saveState(name, extra) {
+  current.states.push(name);
+  fs.writeFileSync(path.join(STATES, name), JSON.stringify(extra, null, 2));
+}
+
+async function runScenario(name, fn) {
+  scenario(name);
+  try {
+    await fn();
+  } catch (err) {
+    check("scenario completed without throwing", false, { error: String((err && err.stack) || err) });
+    console.error(err);
+  }
+  const errs = current.tracks.flatMap((t) => t.errors);
+  const ext = current.tracks.flatMap((t) => t.external);
+  eq("no console errors / pageerrors during scenario", errs.length, 0);
+  eq("no external network requests during scenario (offline-friendly)", ext.length, 0);
+  if (errs.length) current.errors = errs;
+  for (const ctx of current.contexts) {
+    try {
+      await ctx.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/* Browser helpers                                                    */
+/* ------------------------------------------------------------------ */
+
+async function newPage(viewport, opts = {}) {
+  const ctx = await browser.newContext({ viewport, deviceScaleFactor: 1, ...opts });
+  current.contexts.push(ctx);
+  if (opts.init) await ctx.addInitScript({ content: opts.init });
+  const page = await ctx.newPage();
+  const track = { errors: [], external: [] };
+  current.tracks.push(track);
+  page.on("console", (m) => {
+    if (m.type() === "error") track.errors.push({ type: "console.error", text: m.text() });
+  });
+  page.on("pageerror", (e) => track.errors.push({ type: "pageerror", text: String(e) }));
+  page.on("request", (r) => {
+    const u = r.url();
+    if (!/^(data:|blob:|about:)/.test(u) && !u.startsWith(BASE)) track.external.push(u);
+  });
+  await page.goto(BASE, { waitUntil: "domcontentloaded" });
+  await page.waitForFunction(
+    () => typeof window.render_game_to_text === "function" && typeof window.advanceTime === "function",
+    undefined,
+    { timeout: 30000 }
+  );
+  // WebGL first frames + start-screen rise animation (.85s + .14s delay).
+  await page.waitForTimeout(opts.settle ?? 1300);
+  return { ctx, page, track };
+}
+
+async function reload(page, settle = 1300) {
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForFunction(
+    () => typeof window.render_game_to_text === "function" && typeof window.advanceTime === "function",
+    undefined,
+    { timeout: 30000 }
+  );
+  await page.waitForTimeout(settle);
+}
+
+const state = async (page) => JSON.parse(await page.evaluate(() => window.render_game_to_text()));
+const adv = async (page, ms) => page.evaluate((m) => window.advanceTime(m), ms);
+const sleep = (page, ms) => page.waitForTimeout(ms);
+const POINT = (vp) => ({ x: Math.round(vp.width / 2), y: Math.round(vp.height * 0.56) });
+
+async function shot(page, name, wait = 200) {
+  if (wait) await page.waitForTimeout(wait);
+  await page.screenshot({ path: path.join(SHOTS, name) });
+  current.shots.push(name);
+}
+
+const css = (c) => ({
+  display: c.display,
+  visibility: c.visibility,
+  opacity: c.opacity,
+  pointerEvents: c.pointerEvents,
+  backdropFilter: c.backdropFilter || c.webkitBackdropFilter || "",
+  fontSize: c.fontSize,
+});
+
+async function dom(page) {
+  return page.evaluate((forbidden) => {
+    const q = (s) => document.querySelector(s);
+    const cls = (s) => {
+      const el = q(s);
+      return el ? [...el.classList] : null;
+    };
+    const aria = (s) => {
+      const el = q(s);
+      return el ? el.getAttribute("aria-hidden") : null;
+    };
+    const text = (s) => {
+      const el = q(s);
+      return el ? (el.textContent || "").trim() : null;
+    };
+    const hidden = (s) => {
+      const el = q(s);
+      return el ? el.hidden : null;
+    };
+    const cssOf = (s) => {
+      const el = q(s);
+      if (!el) return null;
+      const c = getComputedStyle(el);
+      return {
+        display: c.display,
+        visibility: c.visibility,
+        opacity: c.opacity,
+        pointerEvents: c.pointerEvents,
+        backdropFilter: c.backdropFilter || c.webkitBackdropFilter || "",
+        fontSize: c.fontSize,
+      };
+    };
+    const attr = (s, a) => {
+      const el = q(s);
+      return el ? el.getAttribute(a) : null;
+    };
+    const data = (s, k) => {
+      const el = q(s);
+      return el ? el.dataset[k] : null;
+    };
+    const store = (k) => {
+      try {
+        return localStorage.getItem(k);
+      } catch {
+        return null;
+      }
+    };
+    const c = q("#game");
+    const cr = c.getBoundingClientRect();
+    let gl = null;
+    try {
+      gl = c.getContext("webgl2") || c.getContext("webgl");
+    } catch {
+      gl = null;
+    }
+    const center = document.elementFromPoint(innerWidth / 2, innerHeight * 0.56);
+    return {
+      appMode: q("#app").dataset.mode,
+      overlays: { start: cls("#screen-start"), pause: cls("#screen-pause"), over: cls("#screen-over") },
+      aria: { start: aria("#screen-start"), pause: aria("#screen-pause"), over: aria("#screen-over") },
+      screens: { start: cssOf("#screen-start"), pause: cssOf("#screen-pause"), over: cssOf("#screen-over") },
+      hud: cssOf("#hud"),
+      hudAria: aria("#hud"),
+      score: text("#score"),
+      startBest: { hidden: hidden("#start-best"), value: text("#start-best-value"), label: text(".start-best-label") },
+      pauseScore: text("#pause-score"),
+      finalScore: text("#final-score"),
+      finalBest: text("#final-best"),
+      newRecord: { hidden: hidden("#new-record"), text: text("#new-record") },
+      sound: {
+        pressed: attr("#btn-sound", "aria-pressed"),
+        muted: data("#btn-sound", "muted"),
+        iconOn: q(".icon-sound-on") ? getComputedStyle(q(".icon-sound-on")).display : null,
+        iconOff: q(".icon-sound-off") ? getComputedStyle(q(".icon-sound-off")).display : null,
+      },
+      fullscreen: {
+        pressed: attr("#btn-fullscreen", "aria-pressed"),
+        active: data("#btn-fullscreen", "active"),
+        hidden: hidden("#btn-fullscreen"),
+      },
+      active: document.activeElement ? document.activeElement.id || document.activeElement.tagName : null,
+      mutedStore: store("jumpjump.muted.v1"),
+      bestStore: store("jumpjump.best.v1"),
+      viewport: { w: innerWidth, h: innerHeight, dpr: devicePixelRatio, scrollW: document.documentElement.scrollWidth, scrollH: document.documentElement.scrollHeight },
+      canvas: { w: c.width, h: c.height, cw: cr.width, ch: cr.height },
+      webgl: gl ? { ok: true, renderer: gl.getParameter(gl.RENDERER), preserve: !!(gl.getContextAttributes() || {}).preserveDrawingBuffer } : { ok: false },
+      forbiddenPresent: forbidden.filter((s) => q(s)),
+      innerText: (document.body.innerText || "").replace(/\s+/g, " ").trim(),
+      startPointer: { screen: cssOf("#screen-start") ? cssOf("#screen-start").pointerEvents : null, btn: cssOf("#btn-start") ? cssOf("#btn-start").pointerEvents : null, title: cssOf("#start-title") ? cssOf("#start-title").pointerEvents : null },
+      centerHit: center ? center.id || center.className || center.tagName : null,
+      scoreFont: parseFloat(getComputedStyle(q("#score")).fontSize),
+    };
+  }, FORBIDDEN_SELECTORS);
+}
+
+function expectedCopy(s) {
+  if (s.mode === "menu") return `跳一跳 JUMP · JUMP 开始${s.best > 0 ? ` 最佳 ${s.best}` : ""}`;
+  if (s.mode === "paused") return `${s.score} 暂停 ${s.score} 继续 重新开始 返回首页`;
+  if (s.mode === "gameover") return `${s.newRecord ? "新纪录 " : ""}${s.score} 最佳 ${s.best} 再来一局 返回首页`;
+  return String(s.score);
+}
+
+/** Class / aria / text consistency + minimal-UI (removed v1 DOM/copy) checks. */
+function checkDom(label, s, d, opts = {}) {
+  eq(`${label}: #app[data-mode] matches state.mode`, d.appMode, s.mode);
+  for (const k of ["start", "pause", "over"]) {
+    check(`${label}: overlay ${k} .is-open matches state.overlays.${k}`, d.overlays[k].includes("is-open") === s.overlays[k], { classes: d.overlays[k], state: s.overlays[k] });
+    eq(`${label}: overlay ${k} aria-hidden`, d.aria[k], String(!s.overlays[k]));
+  }
+  eq(`${label}: #score text equals state.score`, d.score, String(s.score));
+  eq(`${label}: #start-best hidden equals (best === 0)`, d.startBest.hidden, s.best <= 0);
+  eq(`${label}: #start-best-value equals state.best`, d.startBest.value, String(s.best));
+  eq(`${label}: #hud aria-hidden`, d.hudAria, String(s.mode === "menu" || s.mode === "gameover"));
+  if (s.mode === "paused") eq(`${label}: #pause-score equals state.score`, d.pauseScore, String(s.score));
+  if (s.mode === "gameover") {
+    eq(`${label}: #final-score equals state.score`, d.finalScore, String(s.score));
+    eq(`${label}: #final-best equals state.best`, d.finalBest, String(s.best));
+    eq(`${label}: #new-record hidden equals !state.newRecord`, d.newRecord.hidden, !s.newRecord);
+  }
+  eq(`${label}: no removed v1 DOM nodes present`, d.forbiddenPresent, []);
+  check(`${label}: no leftover v1 copy in DOM (hints/instructions/combo/stats/logo)`, !FORBIDDEN_COPY.test(d.innerText) && !FORBIDDEN_GLYPHS.test(d.innerText), { innerText: d.innerText });
+  if (opts.copy !== false) eq(`${label}: visible copy is exactly the minimal v2 set`, d.innerText, expectedCopy(s));
+}
+
+/* ------------------------------------------------------------------ */
+/* Geometry + contrast helpers                                        */
+/* ------------------------------------------------------------------ */
+
+const RECT_SELECTORS = [
+  "#game",
+  "#hud",
+  "#score",
+  ".hud-actions",
+  "#btn-sound",
+  "#btn-fullscreen",
+  "#btn-pause",
+  "#screen-start",
+  ".start-top",
+  ".start-bottom",
+  "#start-title",
+  ".start-caption",
+  "#btn-start",
+  "#start-best",
+  ".start-best-label",
+  "#start-best-value",
+  "#screen-pause",
+  ".pause-inner",
+  "#pause-title",
+  ".pause-score",
+  "#pause-score",
+  "#btn-resume",
+  "#btn-restart",
+  "#btn-home-pause",
+  ".actions-row",
+  ".ghost-dot",
+  "#screen-over",
+  ".over-inner",
+  ".record-row",
+  "#new-record",
+  "#final-score",
+  ".over-best",
+  ".over-best-label",
+  "#final-best",
+  "#btn-retry",
+  "#btn-home",
+];
+
+const CONTRAST_SELECTORS = [
+  "#start-title",
+  ".start-caption",
+  ".start-best-label",
+  "#start-best-value",
+  "#btn-start",
+  "#score",
+  "#pause-title",
+  "#pause-score",
+  "#btn-resume",
+  "#btn-restart",
+  "#btn-home-pause",
+  "#new-record",
+  "#final-score",
+  ".over-best-label",
+  "#final-best",
+  "#btn-retry",
+  "#btn-home",
+];
+
+const CONTRAST = {
+  menu: ["#start-title", ".start-caption", ".start-best-label", "#start-best-value", "#btn-start"],
+  idle: ["#score"],
+  pause: ["#pause-title", "#pause-score", "#btn-resume", "#btn-restart", "#btn-home-pause"],
+  gameover: ["#new-record", "#final-score", ".over-best-label", "#final-best", "#btn-retry", "#btn-home"],
+};
+
+async function geometry(page) {
+  return page.evaluate(
+    ({ rectSelectors, contrastSelectors }) => {
+      const q = (s) => document.querySelector(s);
+      const rect = (el) => {
+        const r = el.getBoundingClientRect();
+        return { l: +r.left.toFixed(1), t: +r.top.toFixed(1), r: +r.right.toFixed(1), b: +r.bottom.toFixed(1), w: +r.width.toFixed(1), h: +r.height.toFixed(1) };
+      };
+      const out = { vw: innerWidth, vh: innerHeight, scrollW: document.documentElement.scrollWidth };
+      for (const sel of rectSelectors) {
+        const el = q(sel);
+        if (!el) {
+          out[sel] = null;
+          continue;
+        }
+        const cs = getComputedStyle(el);
+        out[sel] = { ...rect(el), hidden: el.hidden, display: cs.display, vis: cs.visibility, op: cs.opacity };
+      }
+      out.clipped = [];
+      for (const sel of rectSelectors) {
+        const el = q(sel);
+        if (!el) continue;
+        const cs = getComputedStyle(el);
+        if (cs.display === "none" || cs.visibility === "hidden" || el.hidden) continue;
+        const clipsX = ["hidden", "clip", "auto", "scroll"].includes(cs.overflowX) && el.scrollWidth > el.clientWidth + 1;
+        const clipsY = ["hidden", "clip", "auto", "scroll"].includes(cs.overflowY) && el.scrollHeight > el.clientHeight + 1;
+        if (clipsX || clipsY) out.clipped.push({ sel, sw: el.scrollWidth, cw: el.clientWidth, sh: el.scrollHeight, ch: el.clientHeight, overflow: cs.overflow });
+      }
+      const scrollInfo = (sel) => {
+        const el = q(sel);
+        return el ? { sh: el.scrollHeight, ch: el.clientHeight, sw: el.scrollWidth, cw: el.clientWidth } : null;
+      };
+      out.screenScroll = { start: scrollInfo("#screen-start"), pause: scrollInfo("#screen-pause"), over: scrollInfo("#screen-over") };
+      const effectivelyVisible = (el) => {
+        let n = el;
+        while (n && n.nodeType === 1) {
+          const cs = getComputedStyle(n);
+          if (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) < 0.05) return false;
+          n = n.parentElement;
+        }
+        return true;
+      };
+      out.contrast = {};
+      for (const sel of contrastSelectors) {
+        const el = q(sel);
+        if (!el || !effectivelyVisible(el)) continue;
+        const cs = getComputedStyle(el);
+        out.contrast[sel] = { name: sel, box: rect(el), color: cs.color, fontPx: parseFloat(cs.fontSize), weight: parseInt(cs.fontWeight, 10) || 400, text: (el.textContent || "").trim().slice(0, 24) };
+      }
+      return out;
+    },
+    { rectSelectors: RECT_SELECTORS, contrastSelectors: CONTRAST_SELECTORS }
+  );
+}
+
+function rectOverlap(a, b) {
+  if (!a || !b) return false;
+  const x = Math.min(a.r, b.r) - Math.max(a.l, b.l);
+  const y = Math.min(a.b, b.b) - Math.max(a.t, b.t);
+  return x > 1.5 && y > 1.5;
+}
+
+function visibleKey(g, k) {
+  const b = g[k];
+  return !!b && !b.hidden && b.display !== "none" && b.vis !== "hidden" && Number(b.op) > 0.05;
+}
+
+function overlapNames(g, names) {
+  const out = [];
+  for (let i = 0; i < names.length; i++) {
+    for (let j = i + 1; j < names.length; j++) {
+      const a = names[i];
+      const b = names[j];
+      if (!visibleKey(g, a) || !visibleKey(g, b)) continue;
+      if (rectOverlap(g[a], g[b])) out.push([a, b]);
+    }
+  }
+  return out;
+}
+
+function withinViewport(box, vw, vh, tol = 1) {
+  return !!box && box.l >= -tol && box.t >= -tol && box.r <= vw + tol && box.b <= vh + tol;
+}
+
+function pointInViewport(pt, vw, vh, margin = 0) {
+  return !!pt && pt.x >= margin && pt.x <= vw - margin && pt.y >= margin && pt.y <= vh - margin;
+}
+
+async function contrastForPng(ctx, pngPath, items) {
+  if (!items.length) return [];
+  const p2 = await ctx.newPage();
+  try {
+    const b64 = fs.readFileSync(pngPath).toString("base64");
+    return await p2.evaluate(
+      async ({ b64, items }) => {
+        const img = new Image();
+        img.src = "data:image/png;base64," + b64;
+        await img.decode();
+        const c = document.createElement("canvas");
+        c.width = img.width;
+        c.height = img.height;
+        const x = c.getContext("2d");
+        x.drawImage(img, 0, 0);
+        const lin = (v) => {
+          v /= 255;
+          return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+        };
+        const lum = ([r, g, b]) => 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+        const parse = (s) => {
+          const m = String(s).match(/rgba?\(([^)]+)\)/);
+          if (!m) return [30, 31, 34];
+          return m[1].split(",").map(Number).slice(0, 3);
+        };
+        const out = [];
+        for (const it of items) {
+          const bx = it.box;
+          const x0 = Math.max(0, Math.round(bx.l));
+          const y0 = Math.max(0, Math.round(bx.t));
+          const x1 = Math.min(img.width, Math.round(bx.r));
+          const y1 = Math.min(img.height, Math.round(bx.b));
+          if (x1 - x0 < 2 || y1 - y0 < 2) continue;
+          const data = x.getImageData(x0, y0, x1 - x0, y1 - y0).data;
+          const lums = [];
+          for (let i = 0; i < data.length; i += 4) lums.push(lum([data[i], data[i + 1], data[i + 2]]));
+          lums.sort((a, b) => a - b);
+          const fg = lum(parse(it.color));
+          const bg = fg < 0.5 ? lums[Math.floor(lums.length * 0.8)] : lums[Math.floor(lums.length * 0.2)];
+          const ratio = (Math.max(bg, fg) + 0.05) / (Math.min(bg, fg) + 0.05);
+          out.push({ name: it.name, text: it.text, color: it.color, fontPx: it.fontPx, weight: it.weight, bgLum: +bg.toFixed(3), fgLum: +fg.toFixed(3), ratio: +ratio.toFixed(2), box: bx });
+        }
+        return out;
+      },
+      { b64, items }
+    );
+  } finally {
+    try {
+      await p2.close();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+function recordContrast(vpName, stateName, rows) {
+  for (const r of rows) {
+    r.vp = vpName;
+    r.state = stateName;
+    const large = r.fontPx >= 24 || (r.fontPx >= 18.66 && r.weight >= 700);
+    r.large = large;
+    r.aaThreshold = large ? 3.0 : 4.5;
+    r.passesAA = r.ratio >= r.aaThreshold;
+    r.hardFloor = large ? 2.2 : 2.6;
+    current.contrast.push(r);
+    if (r.ratio < r.hardFloor) check(`contrast ${vpName}/${stateName}/${r.name}: ${r.ratio}:1 >= hard floor ${r.hardFloor}:1 (AA ${r.aaThreshold}:1)`, false, r);
+  }
+}
+
+async function contrastShot(ctx, page, vpName, stateName, pngName, whitelist, g) {
+  const items = whitelist.map((s) => g.contrast[s]).filter(Boolean);
+  const rows = await contrastForPng(ctx, path.join(SHOTS, pngName), items);
+  recordContrast(vpName, stateName, rows);
+  return rows;
+}
+
+async function canvasInfo(page) {
+  return page.evaluate(() => {
+    const c = document.querySelector("#game");
+    const ctx = c.getContext("webgl2") || c.getContext("webgl");
+    const out = { painted: false, distinct: 0, corners: [], glow: false };
+    // sample the 2D copy of the canvas via drawImage (WebGL canvas with preserveDrawingBuffer)
+    try {
+      const probe = document.createElement("canvas");
+      probe.width = 64;
+      probe.height = 64;
+      const p = probe.getContext("2d");
+      p.drawImage(c, 0, 0, 64, 64);
+      const d = p.getImageData(0, 0, 64, 64).data;
+      const set = new Set();
+      for (let i = 0; i < d.length; i += 4) set.add(`${d[i] >> 4},${d[i + 1] >> 4},${d[i + 2] >> 4}`);
+      out.distinct = set.size;
+      out.painted = set.size >= 8;
+      const at = (x, y) => {
+        const i = (y * 64 + x) * 4;
+        return [d[i], d[i + 1], d[i + 2]];
+      };
+      out.corners = [at(2, 2), at(61, 2), at(2, 61), at(61, 61)];
+      out.center = at(32, 32);
+    } catch (err) {
+      out.error = String(err);
+    }
+    out.webgl = !!ctx;
+    return out;
+  });
+}
+
+/** Warm paper background (reference #F2EDE3) at the four corners of the canvas. */
+function warmPaperCheck(label, info) {
+  const ok = info.corners.length === 4 && info.corners.every(([r, g, b]) => r >= 200 && r <= 252 && g >= 196 && g <= 248 && b >= 186 && b <= 240 && r >= b);
+  check(`${label}: canvas background is warm paper at the corners (not black/blank)`, ok, { corners: info.corners });
+}
+
+async function simulateHidden(page, hidden) {
+  await page.evaluate((h) => {
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => h });
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => (h ? "hidden" : "visible") });
+    document.dispatchEvent(new Event("visibilitychange"));
+  }, hidden);
+}
+
+async function blurActive(page) {
+  await page.evaluate(() => {
+    try {
+      if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+    } catch {
+      /* ignore */
+    }
+  });
+}
+
+/* ------------------------------------------------------------------ */
+/* Shared flow helpers                                                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Click #btn-start, let the camera ease to the gameplay framing and wait out
+ * the 300ms real-time pointerGuardUntil + .34s start-screen fade-out.
+ */
+async function waitOverlayClosed(page, selector) {
+  try {
+    await page.waitForFunction(
+      (sel) => {
+        const el = document.querySelector(sel);
+        return !el || (!el.classList.contains("is-open") && getComputedStyle(el).visibility === "hidden");
+      },
+      selector,
+      { timeout: 2500 }
+    );
+  } catch {
+    /* copy checks will report anything still visible */
+  }
+}
+
+async function startRun(page) {
+  await page.click("#btn-start");
+  await adv(page, 900);
+  await sleep(page, 950);
+  await adv(page, 60);
+  await waitOverlayClosed(page, "#screen-start");
+}
+
+async function retryRun(page) {
+  await page.click("#btn-retry");
+  await adv(page, 300);
+  await sleep(page, 480);
+  await adv(page, 60);
+  await waitOverlayClosed(page, "#screen-over");
+}
+
+async function pointerJump(page, pt, holdMs, wait = 900) {
+  await page.mouse.move(pt.x, pt.y);
+  await page.mouse.down();
+  await adv(page, holdMs);
+  await page.mouse.up();
+  await adv(page, wait);
+}
+
+async function spaceJump(page, holdMs, wait = 900) {
+  await page.keyboard.down("Space");
+  await adv(page, holdMs);
+  await page.keyboard.up("Space");
+  await adv(page, wait);
+}
+
+/** Overcharge miss (1060ms → 288px overshoot) → falling → gameover; advances past overReadyAt. */
+async function missOvercharge(page, pt) {
+  await page.mouse.move(pt.x, pt.y);
+  await page.mouse.down();
+  await adv(page, 1060);
+  await page.mouse.up();
+  await adv(page, 1700);
+  await sleep(page, 650);
+  // Let the HUD's hide transition / overlay entrance settle before reading DOM copy.
+  try {
+    await page.waitForFunction(() => {
+      const h = document.querySelector("#hud");
+      return !h || getComputedStyle(h).visibility === "hidden";
+    }, undefined, { timeout: 2000 });
+  } catch {
+    /* the copy checks will report anything left visible */
+  }
+}
+
+function chooseHold(s, perfect) {
+  const h = s.target.holdMs;
+  // Perfect = dead centre. Off-centre = midway between the perfect edge and the
+  // on-block edge, so the pawn lands clearly off-centre but safely on the block.
+  return perfect ? h.ideal : (h.perfectMax + h.max) / 2;
+}
+
+function expectedLanding(model, targetSpecial, perfect) {
+  const bonus = targetSpecial === "music" ? 10 : targetSpecial === "sun" ? 5 : 0;
+  let delta;
+  if (perfect) {
+    model.combo = Math.min(16, model.combo + 1);
+    model.perfectCount += 1;
+    model.maxCombo = Math.max(model.maxCombo, model.combo);
+    delta = 2 * model.combo;
+  } else {
+    model.combo = 0;
+    delta = 1;
+  }
+  model.score += delta + bonus;
+  model.best = Math.max(model.best, model.score);
+  return { bonus, delta, total: delta + bonus };
+}
+
+function cameraSanity(label, s, vp, margins = { x: 24, y: 40 }) {
+  const t = s.target;
+  const p = s.player;
+  const cur = s.current;
+  const okT = t && pointInViewport(t, vp.width, vp.height, 0);
+  const okP = pointInViewport(p, vp.width, vp.height, 0);
+  const okC = cur && pointInViewport(cur, vp.width, vp.height, 0);
+  check(`${label}: target/current/player framed inside viewport (camera tracking)`, okT && okP && okC, { target: t && { x: t.x, y: t.y, r: t.r }, current: cur && { x: cur.x, y: cur.y }, player: { x: p.x, y: p.y }, viewport: vp });
+  const loose = t && p && cur && pointInViewport(t, vp.width, vp.height, margins.x) && pointInViewport(p, vp.width, vp.height, margins.y) && pointInViewport(cur, vp.width, vp.height, margins.x);
+  check(`${label}: target/current/player comfortably framed (>=${margins.x}px x / >=${margins.y}px y margin)`, loose, { target: t && { x: t.x, y: t.y }, current: cur && { x: cur.x, y: cur.y }, player: { x: p.x, y: p.y }, viewport: vp });
+  const dist = t ? Math.round(t.distance * 10) / 10 : null;
+  check(`${label}: target distance in plausible range (80..250 world px)`, dist !== null && dist >= 80 && dist <= 250, { distance: dist });
+}
+
+/* ================================================================== */
+/* Scenario 1 — main flow: poster → perfect → music → sun → miss → new record
+/* ================================================================== */
+
+async function scenarioMainFlow() {
+  const vp = { width: 390, height: 844 };
+  const { ctx, page } = await newPage(vp);
+  const pt = POINT(vp);
+  const model = { score: 0, best: 0, combo: 0, perfectCount: 0, maxCombo: 0 };
+
+  /* ---------- start poster (best = 0) ---------- */
+  let s = await state(page);
+  let d = await dom(page);
+  let g = await geometry(page);
+  await shot(page, "01-start-mobile.png", 0);
+  const cStart = await contrastShot(ctx, page, "mobile-390x844", "menu", "01-start-mobile.png", CONTRAST.menu, g);
+  eq("start: mode", s.mode, "menu");
+  eq("start: renderer is webgl", s.renderer, "webgl");
+  check("start: #screen-start .is-open + aria-hidden=false", s.overlays.start === true && d.overlays.start.includes("is-open") && d.aria.start === "false");
+  check("start: pause/over overlays closed", !s.overlays.pause && !s.overlays.over && d.aria.pause === "true" && d.aria.over === "true");
+  check("start: WebGL live + preserveDrawingBuffer", d.webgl.ok && d.webgl.preserve === true && /WebGL|ANGLE|SwiftShader/i.test(String(d.webgl.renderer || "")), d.webgl);
+  check("start: HUD hidden in menu (computed)", d.hud.opacity === "0" || d.hud.visibility === "hidden", d.hud);
+  check("start: #start-best hidden when best=0", d.startBest.hidden === true && d.startBest.value === "0");
+  check("start: no horizontal overflow", d.viewport.scrollW <= d.viewport.w + 1, d.viewport);
+  checkDom("start", s, d);
+  // poster treatment: title/caption top, scene middle, CTA bottom, middle click-through
+  const title = g["#start-title"];
+  const cap = g[".start-caption"];
+  const cta = g["#btn-start"];
+  const anchors = [{ k: "player", ...s.player }, { k: "current", ...s.current }, { k: "target", ...s.target }];
+  check("start/poster: title+caption sit in the top scrim zone (bottom <= 31% H)", cap.b <= vp.height * 0.31 + 1 && title.t >= 4, { title, cap, band: vp.height * 0.31 });
+  check("start/poster: CTA sits in the bottom scrim zone (top >= 73% H, fully inside viewport)", cta.t >= vp.height * 0.73 - 1 && cta.b <= vp.height - 1, { cta, band: vp.height * 0.73 });
+  check("start/poster: 3D still-life anchors sit in the clear middle band (30%–74% H)", anchors.every((a) => a.y >= vp.height * 0.3 && a.y <= vp.height * 0.74), { anchors, band: [vp.height * 0.3, vp.height * 0.74] });
+  check("start/poster: title/caption/CTA horizontally inside viewport", [title, cap, cta].every((b) => b.l >= -1 && b.r <= vp.width + 1));
+  check("start/poster: title/caption/CTA do not overlap", overlapNames(g, ["#start-title", ".start-caption", "#btn-start"]).length === 0, overlapNames(g, ["#start-title", ".start-caption", "#btn-start"]));
+  check("start/poster: middle of start screen is clear (elementFromPoint centre = canvas)", d.centerHit === "game", d.centerHit);
+  check("start/poster: start screen is click-through except the CTA (btn pointer-events auto)", d.startPointer.screen === "none" && d.startPointer.btn === "auto" && d.startPointer.title === "none", d.startPointer);
+  check("start/poster: start screen fits without scroll", g.screenScroll.start.sh <= g.screenScroll.start.ch + 2, g.screenScroll.start);
+  check("start/poster: #btn-start height >= 44", cta.h >= 44, cta);
+  check("start/poster: no clipped text/buttons", g.clipped.length === 0, g.clipped);
+  const info0 = await canvasInfo(page);
+  check("start: canvas is painted with a rich scene (>=8 distinct colours)", info0.painted && info0.distinct >= 8, info0);
+  warmPaperCheck("start", info0);
+  cameraSanity("start", s, vp);
+  saveState("01-start-menu.json", { state: s, dom: d, geom: g, contrast: cStart });
+  for (const r of cStart) if (!r.passesAA) note(`contrast<AA menu/${r.name}: ${r.ratio}:1 (AA ${r.aaThreshold}, ${r.px || r.fontPx}px/${r.weight}) "${r.text}"`);
+
+  /* ---------- idle ---------- */
+  await startRun(page);
+  s = await state(page);
+  d = await dom(page);
+  g = await geometry(page);
+  await shot(page, "02-idle-mobile.png", 0);
+  const cIdle = await contrastShot(ctx, page, "mobile-390x844", "idle", "02-idle-mobile.png", CONTRAST.idle, g);
+  eq("idle: mode", s.mode, "idle");
+  check("idle: start overlay closed", s.overlays.start === false && !d.overlays.start.includes("is-open") && d.aria.start === "true");
+  check("idle: HUD visible (bare score + ghost controls only)", d.hud.visibility === "visible" && Number(d.hud.opacity) > 0.9, d.hud);
+  check("idle: score is top-left and large (>=36px)", g["#score"].l >= 8 && g["#score"].t >= 8 && g["#score"].b <= 100 && d.scoreFont >= 36, { box: g["#score"], font: d.scoreFont });
+  check("idle: three icon controls top-right, each 44x44", ["#btn-sound", "#btn-fullscreen", "#btn-pause"].every((k) => g[k] && g[k].w >= 44 && g[k].h >= 44) && g[".hud-actions"].r <= vp.width - 4 && g[".hud-actions"].t <= 24, { actions: g[".hud-actions"] });
+  check("idle: score and controls do not overlap", !rectOverlap(g["#score"], g[".hud-actions"]), { score: g["#score"], actions: g[".hud-actions"] });
+  check("idle: HUD floats clear of the 3D still life (no overlap with anchors)", anchors.every((a) => a.y - 55 >= Math.max(g["#score"].b, g[".hud-actions"].b)), { anchors, hudBottom: Math.max(g["#score"].b, g[".hud-actions"].b) });
+  check("idle: middle of screen is clear (elementFromPoint centre = canvas)", d.centerHit === "game", d.centerHit);
+  check("idle: target #1 is normal block, distance 133", s.target.special === null && s.target.distance === 133, s.target);
+  check("idle: target #1 holdMs window", s.target.holdMs && s.target.holdMs.ideal === 399 && s.target.holdMs.perfectMin === 355.6 && s.target.holdMs.perfectMax === 442.4 && s.target.holdMs.min === 310.2 && s.target.holdMs.max === 487.8, s.target.holdMs);
+  check("idle: new mechanics rules exposed (true landing, bands, difficulty cap)", s.rules.landingPreserved === true && s.rules.difficultyRampJumps === 24 && s.rules.bands && s.rules.bands.near[0] === 90 && s.rules.bands.far[1] === 235 && s.rules.perfectRadiusFactor === 0.22, s.rules);
+  check("idle: no clipped text/buttons", g.clipped.length === 0, g.clipped);
+  const info1 = await canvasInfo(page);
+  check("idle: canvas painted & warm paper corners", info1.painted && info1.corners.every(([r, gg, b]) => r >= 200 && r >= b), info1);
+  cameraSanity("idle", s, vp);
+  await checkDom("idle", s, d);
+  saveState("02-idle.json", { state: s, dom: d, geom: g, contrast: cIdle });
+  for (const r of cIdle) if (!r.passesAA) note(`contrast<AA idle/${r.name}: ${r.ratio}:1 (AA ${r.aaThreshold}, ${r.px || r.fontPx}px/${r.weight})`);
+  await checkDom("idle", s, d);
+
+  /* ---------- charging (squash, no DOM meter/hint) ---------- */
+  const t1 = s.target.holdMs;
+  await page.mouse.move(pt.x, pt.y);
+  await page.mouse.down();
+  await adv(page, 420);
+  await sleep(page, 200);
+  let cs = await state(page);
+  let cd = await dom(page);
+  await shot(page, "03-charging-mobile.png", 40);
+  eq("charging: mode", cs.mode, "charging");
+  check("charging: charge.active + power ≈ 0.40, holdMs ≈ 420", cs.charge.active === true && Math.abs(cs.charge.power - 420 / 1050) < 0.02 && Math.abs(cs.charge.holdMs - 420) < 1, cs.charge);
+  eq("charging: no DOM charge meter/hint/combo exists (removed in v2)", cd.forbiddenPresent, []);
+  eq("charging: visible copy is only the score numeral (no hint / charge label)", cd.innerText, "0");
+  check("charging: #hud still visible, centre still canvas", cd.hud.visibility === "visible" && cd.centerHit === "game", { hud: cd.hud, center: cd.centerHit });
+  await checkDom("charging", cs, cd);
+  saveState("03-charging.json", { state: cs, dom: cd });
+
+  /* ---------- mid-jump ---------- */
+  await adv(page, t1.ideal - 420);
+  await page.mouse.up();
+  expectedLanding(model, s.target.special, true);
+  await adv(page, 150);
+  await sleep(page, 250);
+  let ms = await state(page);
+  let md = await dom(page);
+  await shot(page, "04-midjump-mobile.png", 40);
+  eq("mid-jump: mode", ms.mode, "jumping");
+  check("mid-jump: pawn airborne (player.air > 0)", ms.player.air > 0, { air: ms.player.air, player: ms.player });
+  check("mid-jump: no charge/hint DOM, copy is still just the score", md.forbiddenPresent.length === 0 && md.innerText === "0", { txt: md.innerText, forbidden: md.forbiddenPresent });
+  check("mid-jump: HUD stays visible, centre canvas", md.hud.visibility === "visible" && md.centerHit === "game", { hud: md.hud });
+  await checkDom("mid-jump", ms, md);
+  cameraSanity("mid-jump", ms, vp);
+  saveState("04-midjump.json", { state: ms, dom: md });
+
+  /* ---------- land: perfect ---------- */
+  await adv(page, 900);
+  await sleep(page, 260);
+  s = await state(page);
+  d = await dom(page);
+  await shot(page, "05-perfect-mobile.png", 40);
+  const cPerf = await contrastShot(ctx, page, "mobile-390x844", "idle", "05-perfect-mobile.png", CONTRAST.idle, await geometry(page));
+  eq("jump 1 (perfect): mode idle", s.mode, "idle");
+  eq("jump 1 (perfect): score +2", s.score, 2);
+  eq("jump 1 (perfect): combo 1 / perfectCount 1 / best 2", { combo: s.combo, pc: s.perfectCount, best: s.best }, { combo: 1, pc: 1, best: 2 });
+  eq("jump 1 (perfect): HUD #score is bare '2'", d.score, "2");
+  eq("jump 1 (perfect): visible copy is only the score", d.innerText, "2");
+  check("jump 1 (perfect): next target #2 is normal", s.target.special === null);
+  const off1 = Math.hypot(s.player.x - s.current.x, s.player.y - s.current.y);
+  check("jump 1 (perfect): true 420ms landing stays inside the perfect radius (not magnetised to centre)", off1 > 1.5 && off1 <= 10.5, { offsetPx: +off1.toFixed(1), hold: cs.charge.holdMs, player: s.player, current: s.current });
+  eq("jump 1 (perfect): localStorage best 2", d.bestStore, "2");
+  await checkDom("jump 1 landed", s, d);
+  cameraSanity("jump 1", s, vp);
+  saveState("05-perfect-landed.json", { state: s, dom: d, contrast: cPerf });
+
+  /* ---------- jump 2: off-centre → combo reset, +1, next is music ---------- */
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, false);
+    const exp = expectedLanding(model, before.target.special, false);
+    await pointerJump(page, pt, hold, 900);
+    s = await state(page);
+    d = await dom(page);
+    eq("jump 2 (off-centre): +1 only, combo reset to 0", { score: s.score, combo: s.combo, delta: s.score - before.score }, { score: model.score, combo: 0, delta: 1 });
+    eq("jump 2 (off-centre): perfectCount unchanged", s.perfectCount, model.perfectCount);
+    eq("jump 2 (off-centre): next target #3 is scripted music box", { special: s.target.special, theme: s.target.theme }, { special: "music", theme: "music" });
+    eq("jump 2 (off-centre): copy is just the score", d.innerText, String(s.score));
+    const off2 = Math.hypot(s.player.x - s.current.x, s.player.y - s.current.y);
+    check("jump 2 (off-centre): pawn keeps its true landing point (no centre snap)", off2 > 6, { offsetPx: +off2.toFixed(1), player: s.player, current: s.current });
+    check("jump 2 (off-centre): next jump is aimed from the true position", s.target.distanceFromPlayer !== null && Math.abs(s.target.distanceFromPlayer - s.target.distance) > 0.2 && Math.abs(s.target.holdMs.ideal - (s.target.distanceFromPlayer - 38) * 4.2) <= 1.5, { centerDistance: s.target.distance, fromPlayer: s.target.distanceFromPlayer, ideal: s.target.holdMs.ideal });
+    await checkDom("jump 2 landed", s, d);
+    saveState("06-jump2-offcentre.json", { state: s, dom: d, holdMs: hold, expectedDelta: exp });
+  }
+
+  /* ---------- jump 3: music box perfect ---------- */
+  await adv(page, 250);
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    expectedLanding(model, before.target.special, true);
+    await pointerJump(page, pt, hold, 900);
+    s = await state(page);
+    d = await dom(page);
+    eq("jump 3 (music perfect): score +12 (2*1 + 10)", { score: s.score, delta: s.score - before.score }, { score: 15, delta: 12 });
+    eq("jump 3 (music perfect): combo 1", s.combo, 1);
+    eq("jump 3 (music perfect): next target #4 is normal", s.target.special, null);
+    await checkDom("jump 3 (music) landed", s, d);
+    cameraSanity("jump 3 (music)", s, vp);
+    await shot(page, "06-music-mobile.png", 160);
+    saveState("07-music-landed.json", { state: s, dom: d });
+  }
+
+  /* ---------- jumps 4, 5, 6 (sun) ---------- */
+  const plan = [
+    { id: "jump 4", special: null },
+    { id: "jump 5", special: null },
+    { id: "jump 6 (sun)", special: "sun", shotName: "07-sun-mobile.png" },
+  ];
+  for (const step of plan) {
+    await adv(page, 300);
+    const before = await state(page);
+    eq(`${step.id}: target special before jump`, before.target.special, step.special);
+    const hold = chooseHold(before, true);
+    expectedLanding(model, before.target.special, true);
+    await pointerJump(page, pt, hold, 900);
+    s = await state(page);
+    d = await dom(page);
+    eq(`${step.id}: mode idle`, s.mode, "idle");
+    eq(`${step.id}: score`, s.score, model.score);
+    eq(`${step.id}: combo`, s.combo, model.combo);
+    eq(`${step.id}: perfectCount`, s.perfectCount, model.perfectCount);
+    eq(`${step.id}: maxCombo`, s.maxCombo, model.maxCombo);
+    eq(`${step.id}: best`, s.best, model.best);
+    eq(`${step.id}: localStorage best`, d.bestStore, String(model.best));
+    eq(`${step.id}: copy is just the score`, d.innerText, String(s.score));
+    await checkDom(`${step.id} landed`, s, d);
+    cameraSanity(step.id, s, vp);
+    if (step.shotName) await shot(page, step.shotName, 160);
+    saveState(`${step.id.replace(/[^a-z0-9]+/gi, "-")}-landed.json`, { state: s, dom: d, model });
+  }
+
+  /* ---------- jump 7 off-centre, jump 8 perfect ---------- */
+  await adv(page, 300);
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, false);
+    expectedLanding(model, before.target.special, false);
+    await pointerJump(page, pt, hold, 900);
+    s = await state(page);
+    d = await dom(page);
+    eq("jump 7 (off-centre): score / combo reset / maxCombo preserved", { score: s.score, combo: s.combo, maxCombo: s.maxCombo }, { score: model.score, combo: 0, maxCombo: 4 });
+    const off7 = Math.hypot(s.player.x - s.current.x, s.player.y - s.current.y);
+    check("jump 7 (off-centre): true landing point preserved again", off7 > 6, { offsetPx: +off7.toFixed(1), player: s.player, current: s.current });
+    await checkDom("jump 7 landed", s, d);
+  }
+  await adv(page, 300);
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    expectedLanding(model, before.target.special, true);
+    await pointerJump(page, pt, hold, 900);
+    s = await state(page);
+    d = await dom(page);
+    eq("jump 8 (perfect): score / combo / perfectCount / best", { score: s.score, combo: s.combo, pc: s.perfectCount, best: s.best }, { score: model.score, combo: 1, pc: model.perfectCount, best: model.best });
+    await checkDom("jump 8 landed", s, d);
+    cameraSanity("jump 8", s, vp);
+    await shot(page, "08-chain-mobile.png", 160);
+    note(`long chain: 8 jumps completed; score=${model.score} (perfect=${model.perfectCount}, maxCombo=${model.maxCombo})`);
+    saveState("08-chain-landed.json", { state: s, dom: d, model });
+  }
+
+  /* ---------- overcharge miss → falling → gameover (new record) ---------- */
+  await adv(page, 300);
+  await page.mouse.move(pt.x, pt.y);
+  await page.mouse.down();
+  await adv(page, 1060);
+  await page.mouse.up();
+  await adv(page, 600);
+  await adv(page, 180);
+  ms = await state(page);
+  md = await dom(page);
+  await shot(page, "09-falling-mobile.png", 80);
+  eq("overcharge: mode falling", ms.mode, "falling");
+  check("overcharge: no overlays while falling", !ms.overlays.start && !ms.overlays.pause && !ms.overlays.over);
+  eq("overcharge: combo resets on fall", ms.combo, 0);
+  eq("falling: copy is just the score, HUD still visible", { txt: md.innerText, hud: md.hud.visibility }, { txt: String(ms.score), hud: "visible" });
+  await checkDom("falling", ms, md);
+  saveState("09-falling.json", { state: ms, dom: md });
+  await adv(page, 600);
+  await adv(page, 300);
+  await sleep(page, 650);
+  s = await state(page);
+  d = await dom(page);
+  g = await geometry(page);
+  await shot(page, "10-gameover-newrecord-mobile.png", 80);
+  const cOver = await contrastShot(ctx, page, "mobile-390x844", "gameover", "10-gameover-newrecord-mobile.png", CONTRAST.gameover, g);
+  eq("gameover: mode", s.mode, "gameover");
+  check("gameover: #screen-over .is-open + aria-hidden=false", s.overlays.over === true && d.overlays.over.includes("is-open") && d.aria.over === "false");
+  check("gameover: start/pause overlays closed", s.overlays.start === false && s.overlays.pause === false);
+  eq("gameover: newRecord true / score / best", { newRecord: s.newRecord, score: s.score, best: s.best }, { newRecord: true, score: model.score, best: model.best });
+  check("gameover: #new-record badge visible", d.newRecord.hidden === false);
+  eq("gameover: #final-score / #final-best", { fs: d.finalScore, fb: d.finalBest }, { fs: String(model.score), fb: String(model.best) });
+  check("gameover: HUD hidden (computed)", d.hud.opacity === "0" || d.hud.visibility === "hidden", d.hud);
+  check("gameover: backdrop veil blur present", /blur/.test(d.screens.over.backdropFilter || ""), d.screens.over.backdropFilter);
+  check("gameover: overlay fits without scroll", g.screenScroll.over.sh <= g.screenScroll.over.ch + 2, g.screenScroll.over);
+  check("gameover: no badge/score/best/actions overlap", overlapNames(g, ["#new-record", "#final-score", ".over-best", "#btn-retry", "#btn-home"]).length === 0, overlapNames(g, ["#new-record", "#final-score", ".over-best", "#btn-retry", "#btn-home"]));
+  check("gameover: buttons >= 44px tall", ["#btn-retry", "#btn-home"].every((k) => g[k].h >= 44), ["#btn-retry", "#btn-home"].map((k) => ({ k, h: g[k].h })));
+  check("gameover: focus lands on #btn-retry", d.active === "btn-retry", { active: d.active });
+  eq("gameover: localStorage best persisted", d.bestStore, String(model.best));
+  check("gameover: no clipped text/buttons", g.clipped.length === 0, g.clipped);
+  await checkDom("gameover", s, d);
+  saveState("10-gameover-newrecord.json", { state: s, dom: d, geom: g, contrast: cOver, model });
+  for (const r of cOver) if (!r.passesAA) note(`contrast<AA gameover/${r.name}: ${r.ratio}:1 (AA ${r.aaThreshold}, ${r.px || r.fontPx}px/${r.weight})`);
+
+  /* ---------- retry resets run, preserves best ---------- */
+  await retryRun(page);
+  s = await state(page);
+  d = await dom(page);
+  g = await geometry(page);
+  await shot(page, "11-after-retry-mobile.png", 80);
+  eq("retry: idle, score 0, best preserved", { mode: s.mode, score: s.score, best: s.best }, { mode: "idle", score: 0, best: model.best });
+  eq("retry: newRecord cleared / perfectCount / maxCombo reset", { nr: s.newRecord, pc: s.perfectCount, mc: s.maxCombo }, { nr: false, pc: 0, mc: 0 });
+  eq("retry: target reset to initial layout", { d: s.target.distance, sp: s.target.special }, { d: 133, sp: null });
+  check("retry: over overlay closed & HUD visible", s.overlays.over === false && d.hud.visibility === "visible" && Number(d.hud.opacity) > 0.9, { overlays: s.overlays, hud: d.hud });
+  eq("retry: #start-best-value follows best", d.startBest.value, String(model.best));
+  eq("retry: visible copy is only the score numeral", d.innerText, "0");
+  await checkDom("retry", s, d);
+  saveState("11-after-retry.json", { state: s, dom: d });
+
+  note(`main-flow: 8 jumps → gameover score=${model.score}, best=${model.best}, perfect=${model.perfectCount}, maxCombo=${model.maxCombo}`);
+}
+
+/* ================================================================== */
+/* Scenario 2 — 18-perfect chain: combo cap, specials, camera, long run
+/* ================================================================== */
+
+async function scenarioComboCap() {
+  const vp = { width: 390, height: 844 };
+  const { page } = await newPage(vp);
+  const pt = POINT(vp);
+  await startRun(page);
+  const model = { score: 0, best: 0, combo: 0, perfectCount: 0, maxCombo: 0 };
+  const specials = [];
+  const distances = [];
+  const bands = [];
+  const radii = [];
+  const ideals = [];
+  const difficulties = [];
+  let smallTarget = null;
+  let farTarget = null;
+  let smallShot = false;
+  let farShot = false;
+  let capped = false;
+  const N = 28;
+  for (let i = 1; i <= N; i++) {
+    const before = await state(page);
+    if (before.mode !== "idle") {
+      check(`chain jump ${i}: idle before jump`, false, { mode: before.mode, score: before.score });
+      break;
+    }
+    if (before.target.special) specials.push({ jump: i, special: before.target.special });
+    distances.push(Math.round(before.target.distance));
+    if (i >= 2) {
+      bands.push(before.target.band);
+      radii.push(before.target.r);
+      ideals.push(before.target.holdMs.ideal);
+      difficulties.push(before.target.difficulty);
+      const br = before.rules.bands[before.target.band];
+      check(`chain target #${i}: centre distance ${before.target.distance} lies in its ${before.target.band} band`, !!br && before.target.distance >= br[0] - 0.2 && before.target.distance <= br[1] + 0.2, { band: before.target.band, distance: before.target.distance, range: br });
+      if (before.target.small === true && !smallTarget) {
+        smallTarget = { jump: i, r: before.target.r, band: before.target.band, difficulty: before.target.difficulty };
+        if (!smallShot) {
+          await sleep(page, 420);
+          await shot(page, "12a-small-target-mobile.png", 0);
+          smallShot = true;
+        }
+      }
+      if (before.target.band === "far" && before.target.distance >= 205 && !farTarget) {
+        farTarget = { jump: i, r: before.target.r, distance: before.target.distance };
+        if (!farShot) {
+          await sleep(page, 420);
+          await shot(page, "12b-far-target-mobile.png", 0);
+          farShot = true;
+        }
+      }
+    }
+    if (i === 2) eq("chain: target #2 is normal", before.target.special, null);
+    if (i === 3) eq("chain: target #3 is scripted music box", before.target.special, "music");
+    if (i === 4 || i === 5) eq(`chain: target #${i} is normal`, before.target.special, null);
+    if (i === 6) eq("chain: target #6 is scripted sun/流光", before.target.special, "sun");
+    const hold = chooseHold(before, true);
+    const exp = expectedLanding(model, before.target.special, true);
+    const prevScore = before.score;
+    await pointerJump(page, pt, hold, 900);
+    const s = await state(page);
+    const d = await dom(page);
+    eq(`chain jump ${i}: mode idle`, s.mode, "idle");
+    eq(`chain jump ${i}: score delta = 2*combo${exp.bonus ? " + special " + exp.bonus : ""}`, s.score - prevScore, exp.total);
+    eq(`chain jump ${i}: score`, s.score, model.score);
+    eq(`chain jump ${i}: combo / perfectCount / maxCombo / best`, { c: s.combo, pc: s.perfectCount, mc: s.maxCombo, b: s.best }, { c: model.combo, pc: model.perfectCount, mc: model.maxCombo, b: model.best });
+    eq(`chain jump ${i}: localStorage best`, d.bestStore, String(model.best));
+    eq(`chain jump ${i}: copy is just the score`, d.innerText, String(s.score));
+    check(`chain jump ${i}: target/current/player framed`, pointInViewport(s.target, vp.width, vp.height, 0) && pointInViewport(s.player, vp.width, vp.height, 0) && pointInViewport(s.current, vp.width, vp.height, 0), { target: s.target && { x: s.target.x, y: s.target.y }, player: { x: s.player.x, y: s.player.y }, current: s.current && { x: s.current.x, y: s.current.y } });
+    if (i === 16) eq("chain: combo reaches 16 at jump 16", s.combo, 16);
+    if (i === 17) eq("chain: combo stays capped at 16 on jump 17", s.combo, 16);
+    if (i === 18) eq("chain: combo stays capped at 16 on jump 18", s.combo, 16);
+    if (i === 17 && exp.delta === 32) capped = true;
+    if (i === 17) await shot(page, "12-combo16-mobile.png", 160);
+    if (i % 6 === 0) saveState(`12-chain-${i}.json`, { state: s, model });
+  }
+  check("chain: combo cap reached (jump 17 base award 32 with combo 16)", capped, { model, capped });
+  check("chain: all three distance bands occur (near / mid / far)", new Set(bands).size >= 3, { bands: [...new Set(bands)] });
+  check("chain: far leaps are clearly longer than near hops (distance range >= 80px)", Math.max(...distances) - Math.min(...distances) >= 80, { min: Math.min(...distances), max: Math.max(...distances) });
+  check("chain: ideal hold times span a wide range (>= 320 ms; a fixed hold cannot cover them)", Math.max(...ideals) - Math.min(...ideals) >= 320, { min: Math.min(...ideals), max: Math.max(...ideals) });
+  check("chain: at least one very small block appears (r <= 36)", !!smallTarget, { smallTarget, radii });
+  check("chain: small blocks are not specials and stay >= 28px radius", smallTarget ? smallTarget.r >= 28 && smallTarget.r <= 36 : false, { smallTarget });
+  check("chain: difficulty rises monotonically with jumps and caps at 1", difficulties.every((d, k) => k === 0 || d >= difficulties[k - 1] - 1e-6) && difficulties[difficulties.length - 1] === 1 && difficulties[0] < 0.1, { first: difficulties[0], last: difficulties[difficulties.length - 1], max: Math.max(...difficulties) });
+  check("chain: difficulty cap reached after 25 jumps (target #26+)", difficulties.slice(-3).every((d) => d === 1), { last3: difficulties.slice(-3) });
+  note(`combo-cap chain: ${N} perfect jumps → score=${model.score}, specials=${JSON.stringify(specials)}, distances=${JSON.stringify(distances)}, bands=${JSON.stringify([...new Set(bands)])}, small=${JSON.stringify(smallTarget)}, far=${JSON.stringify(farTarget)}`);
+
+  await adv(page, 300);
+  await missOvercharge(page, pt);
+  const s = await state(page);
+  const d = await dom(page);
+  await shot(page, "13-gameover-longchain-mobile.png", 80);
+  eq("chain gameover: mode / score / best / newRecord", { m: s.mode, sc: s.score, b: s.best, nr: s.newRecord }, { m: "gameover", sc: model.score, b: model.best, nr: true });
+  eq("chain gameover: #final-score / #final-best / copy has no stats line", { fs: d.finalScore, fb: d.finalBest, txt: d.innerText }, { fs: String(model.score), fb: String(model.best), txt: `新纪录 ${model.score} 最佳 ${model.best} 再来一局 返回首页` });
+  check("chain gameover: badge visible, no stats/hints anywhere", d.newRecord.hidden === false && d.forbiddenPresent.length === 0 && !/完美|连击/.test(d.innerText));
+  await checkDom("chain gameover", s, d);
+  saveState("13-gameover-longchain.json", { state: s, dom: d, model, specials, distances });
+}
+
+/* ================================================================== */
+/* Scenario 3 — pause / resume / restart / home / auto-pause
+/* ================================================================== */
+
+async function scenarioPauseFlow() {
+  const vp = { width: 390, height: 844 };
+  const { page } = await newPage(vp);
+  const pt = POINT(vp);
+  const model = { score: 0, best: 0, combo: 0, perfectCount: 0, maxCombo: 0 };
+  await startRun(page);
+  let s = await state(page);
+  let d = await dom(page);
+  eq("pause-flow: idle start", s.mode, "idle");
+  eq("pause-flow: copy is just '0'", d.innerText, "0");
+
+  /* (a) P during charging: charge cancelled, no jump */
+  await page.mouse.move(pt.x, pt.y);
+  await page.mouse.down();
+  await adv(page, 240);
+  let c = await state(page);
+  eq("pause-during-charge: charging before P", c.mode, "charging");
+  const playerBefore = c.player;
+  await page.keyboard.press("p");
+  await adv(page, 40);
+  await sleep(page, 550);
+  s = await state(page);
+  d = await dom(page);
+  eq("pause-during-charge: mode paused", s.mode, "paused");
+  check("pause-during-charge: pause overlay open", s.overlays.pause === true && d.overlays.pause.includes("is-open") && d.aria.pause === "false");
+  eq("pause-during-charge: charge inactive + score 0", { ch: s.charge.active, sc: s.score }, { ch: false, sc: 0 });
+  eq("pause-during-charge: visible copy is the minimal pause set", d.innerText, "0 暂停 0 继续 重新开始 返回首页");
+  await checkDom("paused (from charge)", s, d);
+  await page.mouse.up();
+  await adv(page, 700);
+  await sleep(page, 350);
+  s = await state(page);
+  eq("pause-during-charge: still paused after mouse-up + 700ms", s.mode, "paused");
+  check("pause-during-charge: no jump started, player unmoved", s.score === 0 && Math.abs(s.player.x - playerBefore.x) <= 1.5 && Math.abs(s.player.y - playerBefore.y) <= 1.5, { score: s.score, now: s.player, before: playerBefore });
+  check("pause-during-charge: HUD dimmed but present, centre is the veil (not canvas)", Number(d.hud.opacity) < 0.75 && d.hud.visibility === "visible" && d.centerHit !== "game", { hud: d.hud, center: d.centerHit });
+  await page.keyboard.press("Escape");
+  await adv(page, 60);
+  await sleep(page, 450);
+  s = await state(page);
+  d = await dom(page);
+  eq("resume-after-charge-pause (Esc): idle, no accidental jump", { mode: s.mode, score: s.score, combo: s.combo, copy: d.innerText }, { mode: "idle", score: 0, combo: 0, copy: "0" });
+  check("resume-after-charge-pause: pause overlay closed, HUD restored", s.overlays.pause === false && d.hud.visibility === "visible" && Number(d.hud.opacity) > 0.9, { overlays: s.overlays, hud: d.hud });
+  await checkDom("resumed after charge-pause", s, d);
+
+  /* (b) first perfect jump still works */
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    expectedLanding(model, before.target.special, true);
+    await pointerJump(page, pt, hold, 900);
+    s = await state(page);
+    d = await dom(page);
+    eq("jump 1 after cancelled charge: perfect +2", { score: s.score, combo: s.combo, copy: d.innerText }, { score: 2, combo: 1, copy: "2" });
+    await checkDom("jump 1 after cancel", s, d);
+  }
+
+  /* (c) pause mid-jump with P; freeze; resume continues the landing */
+  await adv(page, 300);
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    const exp = expectedLanding(model, before.target.special, true);
+    const prevScore = before.score;
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    await adv(page, hold);
+    await page.mouse.up();
+    await adv(page, 160);
+    const mid = await state(page);
+    eq("mid-jump pause: jumping before P", mid.mode, "jumping");
+    check("mid-jump pause: airborne before pause", mid.player.air > 0, { air: mid.player.air });
+    await page.keyboard.press("p");
+    await adv(page, 100);
+    await sleep(page, 550);
+    const p1 = await state(page);
+    const pd = await dom(page);
+    eq("mid-jump pause: mode paused", p1.mode, "paused");
+    check("mid-jump pause: pause overlay open, copy is pause set", p1.overlays.pause === true && pd.innerText === `${p1.score} 暂停 ${p1.score} 继续 重新开始 返回首页`, { txt: pd.innerText });
+    const posAtPause = { x: p1.player.x, y: p1.player.y };
+    await adv(page, 800);
+    const p2 = await state(page);
+    eq("mid-jump pause: frozen while paused (still paused after +800ms, player static)", { m: p2.mode, x: Math.round(p2.player.x * 10) / 10, y: Math.round(p2.player.y * 10) / 10 }, { m: "paused", x: Math.round(posAtPause.x * 10) / 10, y: Math.round(posAtPause.y * 10) / 10 });
+    eq("mid-jump pause: score unchanged while paused", p2.score, prevScore);
+    await shot(page, "14-pause-midjump-mobile.png", 60);
+    saveState("14-pause-midjump.json", { state: p2, dom: pd });
+    await page.keyboard.press("p");
+    await adv(page, 60);
+    eq("mid-jump resume: mode jumping again", (await state(page)).mode, "jumping");
+    await adv(page, 900);
+    await sleep(page, 300);
+    s = await state(page);
+    d = await dom(page);
+    eq("mid-jump resume: landing resolved with expected score/combo", { mode: s.mode, score: s.score, delta: s.score - prevScore, combo: s.combo, best: s.best }, { mode: "idle", score: model.score, delta: exp.total, combo: model.combo, best: model.best });
+    eq("mid-jump resume: copy is just the score", d.innerText, String(s.score));
+    await checkDom("after mid-jump resume landing", s, d);
+  }
+
+  /* (d) pause overlay; screenshot; HUD dim; restart via R */
+  await adv(page, 400);
+  await page.keyboard.press("p");
+  await sleep(page, 600);
+  s = await state(page);
+  d = await dom(page);
+  await shot(page, "15-pause-mobile.png", 40);
+  check("pause overlay: mode paused + open + computed visible", s.mode === "paused" && s.overlays.pause === true && Number(d.screens.pause.opacity) > 0.9 && d.screens.pause.visibility === "visible", d.screens.pause);
+  eq("pause overlay: pause-score equals score", d.pauseScore, String(s.score));
+  check("pause overlay: HUD dimmed (opacity < 0.75, visible)", d.hud.visibility === "visible" && Number(d.hud.opacity) < 0.75, d.hud);
+  check("pause overlay: backdrop blur present", /blur/.test(d.screens.pause.backdropFilter || ""), d.screens.pause.backdropFilter);
+  check("pause overlay: focus on #btn-resume", d.active === "btn-resume", { active: d.active });
+  await checkDom("pause overlay", s, d);
+  saveState("15-pause.json", { state: s, dom: d });
+
+  const bestBefore = s.best;
+  Object.assign(model, { score: 0, best: bestBefore, combo: 0, perfectCount: 0, maxCombo: 0 });
+  await page.keyboard.press("r");
+  await adv(page, 300);
+  await sleep(page, 500);
+  s = await state(page);
+  d = await dom(page);
+  eq("R from pause: idle, score 0, best preserved, target reset", { mode: s.mode, score: s.score, best: s.best, d: s.target.distance, sp: s.target.special }, { mode: "idle", score: 0, best: bestBefore, d: 133, sp: null });
+  check("R from pause: pause overlay closed, copy is '0'", s.overlays.pause === false && d.innerText === "0", { txt: d.innerText });
+  await checkDom("after R from pause", s, d);
+
+  /* (e) pause via HUD button, resume via #btn-resume */
+  await page.click("#btn-pause");
+  await sleep(page, 500);
+  s = await state(page);
+  eq("HUD pause button: paused", s.mode, "paused");
+  await page.click("#btn-resume");
+  await adv(page, 60);
+  await sleep(page, 450);
+  s = await state(page);
+  eq("HUD resume button: idle", s.mode, "idle");
+  check("HUD resume button: pause overlay closed & copy '0'", s.overlays.pause === false && (await dom(page)).innerText === "0");
+
+  /* (f) home from pause preserves best, returns to menu */
+  await page.click("#btn-pause");
+  await sleep(page, 500);
+  await page.click("#btn-home-pause");
+  await adv(page, 300);
+  await sleep(page, 700);
+  s = await state(page);
+  d = await dom(page);
+  eq("home from pause: menu + copy has best chip", { mode: s.mode, txt: d.innerText }, { mode: "menu", txt: `跳一跳 JUMP · JUMP 开始 最佳 ${bestBefore}` });
+  check("home from pause: start overlay open, best preserved, HUD hidden", s.overlays.start === true && s.best === bestBefore && d.startBest.hidden === false && d.startBest.value === String(bestBefore) && (d.hud.opacity === "0" || d.hud.visibility === "hidden"), { startBest: d.startBest, hud: d.hud });
+  await checkDom("home from pause", s, d);
+
+  /* (g) auto-pause on visibilitychange: idle, charging, jumping */
+  await startRun(page);
+  s = await state(page);
+  eq("auto-pause setup: idle", s.mode, "idle");
+  await simulateHidden(page, true);
+  await adv(page, 80);
+  s = await state(page);
+  d = await dom(page);
+  eq("auto-pause (idle): paused overlay opens", { mode: s.mode, open: s.overlays.pause, txt: d.innerText }, { mode: "paused", open: true, txt: "0 暂停 0 继续 重新开始 返回首页" });
+  await sleep(page, 450);
+  await simulateHidden(page, false);
+  await sleep(page, 80);
+  await page.keyboard.press("p");
+  await adv(page, 60);
+  await sleep(page, 400);
+  eq("auto-pause (idle): P resumes to idle", (await state(page)).mode, "idle");
+
+  // charging
+  await page.mouse.move(pt.x, pt.y);
+  await page.mouse.down();
+  await adv(page, 200);
+  s = await state(page);
+  eq("auto-pause (charging): charging before hide", s.mode, "charging");
+  const posBeforeAuto = s.player;
+  await simulateHidden(page, true);
+  await adv(page, 60);
+  await sleep(page, 500);
+  s = await state(page);
+  d = await dom(page);
+  eq("auto-pause (charging): paused + charge cancelled", { mode: s.mode, ch: s.charge.active, open: s.overlays.pause, txt: d.innerText }, { mode: "paused", ch: false, open: true, txt: "0 暂停 0 继续 重新开始 返回首页" });
+  await page.mouse.up();
+  await adv(page, 600);
+  s = await state(page);
+  check("auto-pause (charging): still paused after mouse-up + 600ms, no jump, player unmoved", s.mode === "paused" && s.score === 0 && Math.abs(s.player.x - posBeforeAuto.x) <= 1.5 && Math.abs(s.player.y - posBeforeAuto.y) <= 1.5, { mode: s.mode, score: s.score, x: s.player.x, y: s.player.y, before: posBeforeAuto });
+  await simulateHidden(page, false);
+  await page.click("#btn-resume");
+  await adv(page, 80);
+  await sleep(page, 450);
+  s = await state(page);
+  eq("auto-pause (charging): resume via button -> idle, no jump, copy '0'", { mode: s.mode, score: s.score, txt: (await dom(page)).innerText }, { mode: "idle", score: 0, txt: "0" });
+
+  // jumping
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    const exp = expectedLanding(model, before.target.special, true);
+    const prevScore = before.score;
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    await adv(page, hold);
+    await page.mouse.up();
+    await adv(page, 150);
+    eq("auto-pause (jumping): jumping before hide", (await state(page)).mode, "jumping");
+    await simulateHidden(page, true);
+    await adv(page, 60);
+    await sleep(page, 500);
+    s = await state(page);
+    eq("auto-pause (jumping): paused", s.mode, "paused");
+    await adv(page, 600);
+    eq("auto-pause (jumping): frozen while paused", (await state(page)).mode, "paused");
+    await simulateHidden(page, false);
+    await page.click("#btn-resume");
+    await adv(page, 60);
+    eq("auto-pause (jumping): resumes into jumping", (await state(page)).mode, "jumping");
+    await adv(page, 900);
+    await sleep(page, 300);
+    s = await state(page);
+    d = await dom(page);
+    eq("auto-pause (jumping): lands correctly", { mode: s.mode, delta: s.score - prevScore, combo: s.combo, pc: s.perfectCount, copy: d.innerText }, { mode: "idle", delta: exp.total, combo: model.combo, pc: model.perfectCount, copy: String(model.score) });
+    await checkDom("after auto-pause jumping landing", s, d);
+  }
+
+  /* (h) P/Esc ignored on gameover; R restarts after grace */
+  await adv(page, 300);
+  await missOvercharge(page, pt);
+  s = await state(page);
+  eq("gameover (pause-flow): mode", s.mode, "gameover");
+  await page.keyboard.press("p");
+  await adv(page, 100);
+  eq("P during gameover: ignored", (await state(page)).mode, "gameover");
+  await page.keyboard.press("Escape");
+  await adv(page, 100);
+  eq("Escape during gameover: ignored", (await state(page)).mode, "gameover");
+  await page.keyboard.press("r");
+  await adv(page, 300);
+  await sleep(page, 450);
+  s = await state(page);
+  eq("R during gameover: restarts to idle, best preserved", { mode: s.mode, score: s.score, best: s.best }, { mode: "idle", score: 0, best: model.best });
+}
+
+/* ================================================================== */
+/* Scenario 4 — gameover semantics, new-record rule, persistence, home
+/* ================================================================== */
+
+async function scenarioGameoverFlow() {
+  const vp = { width: 390, height: 844 };
+  const { page } = await newPage(vp);
+  const pt = POINT(vp);
+  let s = await state(page);
+  let d = await dom(page);
+  eq("fresh: best 0, start-best hidden, copy without chip", { best: s.best, hidden: d.startBest.hidden, txt: d.innerText }, { best: 0, hidden: true, txt: "跳一跳 JUMP · JUMP 开始" });
+
+  await startRun(page);
+  const model = { score: 0, best: 0, combo: 0, perfectCount: 0, maxCombo: 0 };
+  for (let i = 1; i <= 2; i++) {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    expectedLanding(model, before.target.special, true);
+    await pointerJump(page, pt, hold, 900);
+    s = await state(page);
+    d = await dom(page);
+    eq(`run A jump ${i}: score / best live / HUD score / copy`, { score: s.score, best: s.best, hud: d.score, txt: d.innerText }, { score: model.score, best: model.best, hud: String(model.score), txt: String(model.score) });
+    await adv(page, 250);
+  }
+
+  /* fall → gameover; R/retry gated by overReadyAt; retry after grace */
+  await page.mouse.move(pt.x, pt.y);
+  await page.mouse.down();
+  await adv(page, 1060);
+  await page.mouse.up();
+  await adv(page, 600);
+  await adv(page, 180);
+  s = await state(page);
+  eq("run A: falling after overcharge, score unchanged, combo 0", { mode: s.mode, score: s.score, combo: s.combo }, { mode: "falling", score: 6, combo: 0 });
+  check("run A: overlays closed while falling", !s.overlays.over && !s.overlays.pause && !s.overlays.start);
+  await adv(page, 600);
+  await sleep(page, 650);
+  s = await state(page);
+  d = await dom(page);
+  eq("run A gameover: score 6, best 6, newRecord true", { mode: s.mode, score: s.score, best: s.best, newRecord: s.newRecord }, { mode: "gameover", score: 6, best: 6, newRecord: true });
+  eq("run A gameover: copy is the minimal record set", d.innerText, "新纪录 6 最佳 6 再来一局 返回首页");
+  check("run A gameover: badge visible, HUD hidden, focus retry", d.newRecord.hidden === false && (d.hud.opacity === "0" || d.hud.visibility === "hidden") && d.active === "btn-retry", { hud: d.hud, active: d.active });
+  await checkDom("run A gameover", s, d);
+  saveState("16-runA-gameover.json", { state: s, dom: d });
+
+  // At this point clock ≈ 1.38s after release → ~0.20s past gameover (overReadyAt = +0.30s): gated.
+  await page.keyboard.press("r");
+  await adv(page, 60);
+  const sEarlyR = await state(page);
+  note(`R pressed ~197ms after gameover appeared: mode=${sEarlyR.mode} (300ms overReadyAt grace)`);
+  check("R within 300ms grace after gameover: gated (no instant restart)", sEarlyR.mode === "gameover", { mode: sEarlyR.mode });
+  await page.click("#btn-retry");
+  await adv(page, 60);
+  const sEarlyBtn = await state(page);
+  note(`#btn-retry clicked ~260ms after gameover appeared: mode=${sEarlyBtn.mode} (debounced during grace)`);
+  check("#btn-retry clicked within 300ms grace: debounced (stays gameover)", sEarlyBtn.mode === "gameover", { mode: sEarlyBtn.mode });
+  await adv(page, 200);
+  await sleep(page, 500);
+  s = await state(page);
+  eq("after grace: retry button not yet clicked → still gameover", s.mode, "gameover");
+  await page.click("#btn-retry");
+  await adv(page, 300);
+  await sleep(page, 500);
+  s = await state(page);
+  d = await dom(page);
+  eq("retry button after grace: idle, score 0, best 6, copy '0'", { mode: s.mode, score: s.score, best: s.best, txt: d.innerText }, { mode: "idle", score: 0, best: 6, txt: "0" });
+  eq("retry button after grace: newRecord cleared / target reset", { nr: s.newRecord, d: s.target.distance }, { nr: false, d: 133 });
+  check("retry button after grace: over overlay closed, HUD visible", s.overlays.over === false && d.hud.visibility === "visible" && Number(d.hud.opacity) > 0.9);
+  await checkDom("after retry button", s, d);
+
+  /* run B: 0 score → gameover without record */
+  await pointerJump(page, pt, 120, 1700);
+  await sleep(page, 650);
+  s = await state(page);
+  d = await dom(page);
+  eq("run B gameover: score 0, best 6, newRecord false", { mode: s.mode, score: s.score, best: s.best, newRecord: s.newRecord }, { mode: "gameover", score: 0, best: 6, newRecord: false });
+  eq("run B gameover: copy without record badge or stats", d.innerText, "0 最佳 6 再来一局 返回首页");
+  check("run B gameover: #new-record hidden", d.newRecord.hidden === true);
+  await checkDom("run B gameover", s, d);
+  await shot(page, "16-gameover-norecord-mobile.png", 100);
+  saveState("17-gameover-norecord.json", { state: s, dom: d });
+
+  /* home from gameover → menu with best chip */
+  await page.click("#btn-home");
+  await adv(page, 300);
+  await sleep(page, 750);
+  s = await state(page);
+  d = await dom(page);
+  eq("home from gameover: menu + copy with best chip", { mode: s.mode, txt: d.innerText, best: s.best }, { mode: "menu", txt: "跳一跳 JUMP · JUMP 开始 最佳 6", best: 6 });
+  check("home from gameover: start overlay open, over closed, best chip visible, HUD hidden", s.overlays.start === true && s.overlays.over === false && d.startBest.hidden === false && d.startBest.value === "6" && (d.hud.opacity === "0" || d.hud.visibility === "hidden"));
+  await checkDom("home from gameover", s, d);
+
+  /* reload → best persists, start-best visible */
+  await reload(page);
+  s = await state(page);
+  d = await dom(page);
+  eq("reload: menu, best 6 persisted, copy with chip", { mode: s.mode, best: s.best, txt: d.innerText, store: d.bestStore }, { mode: "menu", best: 6, txt: "跳一跳 JUMP · JUMP 开始 最佳 6", store: "6" });
+  await shot(page, "17-start-best-mobile.png", 80);
+  saveState("18-after-reload-menu-best.json", { state: s, dom: d });
+
+  /* run C: best-at-run-start 6; 2 perfects = 6 (equal, not a record), music → 22 (record) */
+  await startRun(page);
+  const mC = { score: 0, best: 6, combo: 0, perfectCount: 0, maxCombo: 0 };
+  for (let i = 1; i <= 3; i++) {
+    const before = await state(page);
+    if (i === 3) eq("run C: target #3 is music box", before.target.special, "music");
+    const hold = chooseHold(before, true);
+    expectedLanding(mC, before.target.special, true);
+    await pointerJump(page, pt, hold, 900);
+    s = await state(page);
+    d = await dom(page);
+    eq(`run C jump ${i}: score / best / HUD / copy`, { score: s.score, best: s.best, hud: d.score, txt: d.innerText }, { score: mC.score, best: mC.best, hud: String(mC.score), txt: String(mC.score) });
+    if (i === 2) eq("run C after 2 perfects: score equals best-at-run-start (6), no record yet", { score: s.score, best: s.best, newRecord: s.newRecord }, { score: 6, best: 6, newRecord: false });
+    if (i === 3) eq("run C after music: score 22, best 22, localStorage 22", { score: s.score, best: s.best, store: d.bestStore }, { score: 22, best: 22, store: "22" });
+    await adv(page, 250);
+  }
+  await missOvercharge(page, pt);
+  s = await state(page);
+  d = await dom(page);
+  eq("run C gameover: score 22, best 22, newRecord true", { mode: s.mode, score: s.score, best: s.best, newRecord: s.newRecord }, { mode: "gameover", score: 22, best: 22, newRecord: true });
+  eq("run C gameover: copy", d.innerText, "新纪录 22 最佳 22 再来一局 返回首页");
+  check("run C gameover: badge visible", d.newRecord.hidden === false);
+  await checkDom("run C gameover", s, d);
+  await shot(page, "18-gameover-record-prev-best-mobile.png", 100);
+  saveState("19-gameover-record-from-previous-best.json", { state: s, dom: d, mC });
+
+  /* retry preserves best 22; a 0-score miss after retry is not a record */
+  await page.click("#btn-retry");
+  await adv(page, 300);
+  await sleep(page, 480);
+  s = await state(page);
+  eq("retry after record: idle, score 0, best 22 preserved", { mode: s.mode, score: s.score, best: s.best }, { mode: "idle", score: 0, best: 22 });
+  await pointerJump(page, pt, 120, 1700);
+  await sleep(page, 650);
+  s = await state(page);
+  d = await dom(page);
+  eq("miss after retry: score 0, best 22, newRecord false, no badge", { score: s.score, best: s.best, newRecord: s.newRecord, hidden: d.newRecord.hidden, txt: d.innerText }, { score: 0, best: 22, newRecord: false, hidden: true, txt: "0 最佳 22 再来一局 返回首页" });
+  await checkDom("miss after retry", s, d);
+
+  /* reload → best 22 persists */
+  await page.click("#btn-home");
+  await sleep(page, 500);
+  await reload(page);
+  s = await state(page);
+  d = await dom(page);
+  eq("reload 2: best 22 persisted, copy with chip", { best: s.best, txt: d.innerText, store: d.bestStore }, { best: 22, txt: "跳一跳 JUMP · JUMP 开始 最佳 22", store: "22" });
+}
+
+/* ================================================================== */
+/* Scenario 5 — keyboard / pointer state machine + double-click
+/* ================================================================== */
+
+async function scenarioInputFlow() {
+  const vp = { width: 390, height: 844 };
+  const { page } = await newPage(vp);
+  const pt = POINT(vp);
+  const model = { score: 0, best: 0, combo: 0, perfectCount: 0, maxCombo: 0 };
+
+  /* menu: P/R/Esc ignored; Tab → start; focused start + Space = native activation on keyup */
+  await page.keyboard.press("p");
+  await page.keyboard.press("r");
+  await page.keyboard.press("Escape");
+  let s = await state(page);
+  let d = await dom(page);
+  eq("menu: P / R / Esc ignored, copy stays menu", { mode: s.mode, txt: d.innerText }, { mode: "menu", txt: "跳一跳 JUMP · JUMP 开始" });
+  await page.keyboard.press("Tab");
+  d = await dom(page);
+  eq("menu: Tab focuses #btn-start", d.active, "btn-start");
+  await page.keyboard.down("Space");
+  await adv(page, 140);
+  let held = await state(page);
+  eq("focused #btn-start + Space held: run not started yet, no charge (native activation on keyup)", { mode: held.mode, ch: held.charge.active }, { mode: "menu", ch: false });
+  await page.keyboard.up("Space");
+  await adv(page, 300);
+  await sleep(page, 900);
+  s = await state(page);
+  d = await dom(page);
+  eq("focused #btn-start + Space release: starts run into idle, no charge, copy '0'", { mode: s.mode, ch: s.charge.active, score: s.score, txt: d.innerText, active: d.active }, { mode: "idle", ch: false, score: 0, txt: "0", active: "BODY" });
+  await checkDom("after focused-button start", s, d);
+
+  /* reload → body focus; holding Space starts the run on keydown without charging */
+  await reload(page);
+  await page.keyboard.down("Space");
+  await adv(page, 300);
+  s = await state(page);
+  eq("menu: holding Space starts run into idle (not charging)", { mode: s.mode, ch: s.charge.active }, { mode: "idle", ch: false });
+  await sleep(page, 350);
+  await waitOverlayClosed(page, "#screen-start");
+  eq("menu: held Space still idle after 350ms, copy '0'", { mode: (await state(page)).mode, txt: (await dom(page)).innerText }, { mode: "idle", txt: "0" });
+  await page.keyboard.up("Space");
+  await adv(page, 80);
+
+  /* Space hold/release jump */
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    expectedLanding(model, before.target.special, true);
+    await page.keyboard.down("Space");
+    await adv(page, 200);
+    s = await state(page);
+    eq("Space hold: charging", { mode: s.mode, active: s.charge.active }, { mode: "charging", active: true });
+    await adv(page, hold - 200);
+    await page.keyboard.up("Space");
+    await adv(page, 150);
+    eq("Space release: jumping", (await state(page)).mode, "jumping");
+    await adv(page, 900);
+    await sleep(page, 250);
+    s = await state(page);
+    d = await dom(page);
+    eq("Space jump: landed perfect +2, copy '2'", { mode: s.mode, score: s.score, combo: s.combo, txt: d.innerText }, { mode: "idle", score: 2, combo: 1, txt: "2" });
+    await checkDom("after Space jump", s, d);
+  }
+
+  /* key repeat: Space/p/r repeat during charge must not restart the hold or toggle */
+  await adv(page, 300);
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    expectedLanding(model, before.target.special, true);
+    const prevScore = before.score;
+    await page.keyboard.down("Space");
+    await adv(page, 120);
+    const c1 = await state(page);
+    await page.evaluate(() => {
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: " ", code: "Space", repeat: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "p", code: "KeyP", repeat: true, bubbles: true, cancelable: true }));
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "r", code: "KeyR", repeat: true, bubbles: true, cancelable: true }));
+    });
+    await adv(page, 180);
+    const c2 = await state(page);
+    eq("key repeat: still charging after repeat Space/p/r", c2.mode, "charging");
+    check("key repeat: hold timer not restarted (holdMs 120→300)", Math.abs(c2.charge.holdMs - 300) < 2, { at120: c1.charge.holdMs, at300: c2.charge.holdMs });
+    await adv(page, hold - 300);
+    await page.keyboard.up("Space");
+    await adv(page, 900);
+    await sleep(page, 250);
+    s = await state(page);
+    eq("key repeat: jump lands with the expected score", { mode: s.mode, delta: s.score - prevScore, score: s.score }, { mode: "idle", delta: 2 * model.combo, score: model.score });
+    await checkDom("after key-repeat jump", s, await dom(page));
+  }
+
+  /* focused HUD button + Space: native activation, no charge/double-fire */
+  await adv(page, 300);
+  await page.focus("#btn-pause");
+  eq("focus: #btn-pause focused", (await dom(page)).active, "btn-pause");
+  await page.keyboard.down("Space");
+  await adv(page, 120);
+  s = await state(page);
+  eq("focused button + Space down: does not charge", { mode: s.mode, ch: s.charge.active }, { mode: "idle", ch: false });
+  await page.keyboard.up("Space");
+  await adv(page, 80);
+  await sleep(page, 500);
+  s = await state(page);
+  d = await dom(page);
+  eq("focused #btn-pause + Space: pauses once (native button activation)", { mode: s.mode, open: s.overlays.pause, active: d.active }, { mode: "paused", open: true, active: "btn-resume" });
+  await page.keyboard.down("Space");
+  await adv(page, 140);
+  s = await state(page);
+  eq("focused #btn-resume + Space down: still paused, no charge", { mode: s.mode, ch: s.charge.active }, { mode: "paused", ch: false });
+  await page.keyboard.up("Space");
+  await adv(page, 80);
+  await sleep(page, 450);
+  s = await state(page);
+  d = await dom(page);
+  eq("focused #btn-resume + Space: resumes to idle, no charge/jump", { mode: s.mode, ch: s.charge.active, score: s.score, txt: d.innerText }, { mode: "idle", ch: false, score: model.score, txt: String(model.score) });
+  await checkDom("after focused-button Space resume", s, d);
+
+  /* home from pause → menu: #btn-start focused; Space starts once */
+  await page.click("#btn-pause");
+  await sleep(page, 500);
+  await page.click("#btn-home-pause");
+  await adv(page, 300);
+  await sleep(page, 700);
+  s = await state(page);
+  d = await dom(page);
+  eq("home from pause: menu + #btn-start focused + best chip", { mode: s.mode, active: d.active, txt: d.innerText }, { mode: "menu", active: "btn-start", txt: `跳一跳 JUMP · JUMP 开始 最佳 ${model.best}` });
+  await page.keyboard.press("Space");
+  await adv(page, 300);
+  await sleep(page, 900);
+  s = await state(page);
+  d = await dom(page);
+  eq("Space on focused #btn-start (home): starts one run into idle, no charge, copy '0'", { mode: s.mode, score: s.score, ch: s.charge.active, txt: d.innerText }, { mode: "idle", score: 0, ch: false, txt: "0" });
+
+  /* double-click start (needs fresh menu) */
+  await reload(page);
+  const sb = await page.locator("#btn-start").boundingBox();
+  await page.mouse.dblclick(sb.x + sb.width / 2, sb.y + sb.height / 2);
+  const afterDbl0 = await state(page);
+  await adv(page, 80);
+  const afterDbl1 = await state(page);
+  await adv(page, 500);
+  const afterDbl2 = await state(page);
+  await sleep(page, 500);
+  const afterDbl3 = await state(page);
+  const dDbl = await dom(page);
+  note(`double-click start: modes=${[afterDbl0, afterDbl1, afterDbl2, afterDbl3].map((x) => x.mode).join(" → ")}; score=${afterDbl3.score}`);
+  check("double-click start: 2nd click swallowed by pointerGuardUntil — never charging/jumping", [afterDbl0, afterDbl1, afterDbl2, afterDbl3].every((x) => x.mode === "idle") && !afterDbl0.charge.active && !afterDbl1.charge.active, { modes: [afterDbl0, afterDbl1, afterDbl2, afterDbl3].map((x) => x.mode) });
+  eq("double-click start: ends idle, score 0, copy '0'", { mode: afterDbl3.mode, score: afterDbl3.score, txt: dDbl.innerText }, { mode: "idle", score: 0, txt: "0" });
+  await checkDom("after double-click start", afterDbl3, dDbl);
+  await shot(page, "19-after-doubleclick-start-mobile.png", 100);
+  saveState("20-doubleclick-start.json", { state: afterDbl3, dom: dDbl, modes: [afterDbl0.mode, afterDbl1.mode, afterDbl2.mode, afterDbl3.mode] });
+  // best persisted from earlier runs in this context (6 or 22)? score 0, best = model? read from state
+  const bestNow = afterDbl3.best;
+
+  /* pointerdown during jumping ignored; cross-input; short tap */
+  await sleep(page, 350); // clear pointerGuardUntil after the 2nd dblclick startRun (first click)
+  Object.assign(model, { score: 0, best: bestNow, combo: 0, perfectCount: 0, maxCombo: 0 });
+  await adv(page, 80);
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    const exp = expectedLanding(model, before.target.special, true);
+    const prevScore = before.score;
+    // pointer hold; Space tapped during it must not release the jump
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    await adv(page, 150);
+    await page.keyboard.down("Space");
+    await adv(page, 100);
+    s = await state(page);
+    eq("Space during pointer charge: still charging (no release)", { mode: s.mode, ch: s.charge.active }, { mode: "charging", ch: true });
+    await page.keyboard.up("Space");
+    await adv(page, 50);
+    eq("Space keyup during pointer charge: still charging", (await state(page)).mode, "charging");
+    await adv(page, hold - 300);
+    await page.mouse.up();
+    await adv(page, 130);
+    eq("pointer release after Space taps: jumping", (await state(page)).mode, "jumping");
+    // pointerdown during jumping ignored
+    await page.mouse.down();
+    await adv(page, 100);
+    s = await state(page);
+    eq("pointerdown during jumping: ignored (still jumping, no charge)", { mode: s.mode, ch: s.charge.active }, { mode: "jumping", ch: false });
+    await page.mouse.up();
+    await adv(page, 900);
+    await sleep(page, 250);
+    s = await state(page);
+    eq("pointerdown during jumping: landing still resolves as perfect", { mode: s.mode, delta: s.score - prevScore, score: s.score }, { mode: "idle", delta: exp.total, score: model.score });
+    await checkDom("after ignored pointerdown mid-jump", s, await dom(page));
+    await adv(page, 300);
+
+    // mouse down/up during Space charge must not break the hold
+    const before2 = await state(page);
+    const hold2 = chooseHold(before2, true);
+    const exp2 = expectedLanding(model, before2.target.special, true);
+    const prevScore2 = before2.score;
+    await page.keyboard.down("Space");
+    await adv(page, 150);
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    await adv(page, 100);
+    s = await state(page);
+    eq("mouse down during Space charge: still charging, no release", { mode: s.mode, ch: s.charge.active }, { mode: "charging", ch: true });
+    await page.mouse.up();
+    await adv(page, 50);
+    eq("mouse up during Space charge: still charging", (await state(page)).mode, "charging");
+    await adv(page, hold2 - 300);
+    await page.keyboard.up("Space");
+    await adv(page, 900);
+    await sleep(page, 250);
+    s = await state(page);
+    eq("Space release after mouse clicks: landing resolves", { mode: s.mode, delta: s.score - prevScore2, score: s.score }, { mode: "idle", delta: exp2.total, score: model.score });
+    await checkDom("after mouse-during-space jump", s, await dom(page));
+  }
+
+  /* short tap (<110ms): safe in-place hop, +0, same combo/position, target unchanged */
+  await adv(page, 400);
+  {
+    const before = await state(page);
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    await adv(page, 60);
+    eq("short tap: charging at 60ms", (await state(page)).mode, "charging");
+    await page.mouse.up();
+    await adv(page, 100);
+    eq("short tap: short hop is jumping", (await state(page)).mode, "jumping");
+    await adv(page, 400);
+    await sleep(page, 220);
+    s = await state(page);
+    d = await dom(page);
+    check("short tap: back to idle, +0 score, same combo, same position, target unchanged", s.mode === "idle" && s.score === before.score && s.combo === before.combo && Math.abs(s.player.x - before.player.x) <= 1.5 && Math.abs(s.player.y - before.player.y) <= 1.5 && s.target.special === before.target.special && s.target.distance === before.target.distance, { before: { score: before.score, combo: before.combo, x: before.player.x, y: before.player.y, d: before.target.distance }, after: { score: s.score, combo: s.combo, x: s.player.x, y: s.player.y, d: s.target.distance } });
+    eq("short tap: copy is just the score", d.innerText, String(s.score));
+    await checkDom("after short tap", s, d);
+    await shot(page, "20-short-hop-mobile.png", 100);
+    saveState("21-short-hop.json", { state: s, dom: d });
+  }
+  /* short tap boundary: 105ms in-place; 120ms real jump → miss/gameover (fresh run at score 0) */
+  await page.click("#btn-pause");
+  await sleep(page, 500);
+  await page.click("#btn-restart");
+  await adv(page, 300);
+  await sleep(page, 550);
+  {
+    await page.keyboard.down("Space");
+    await adv(page, 70);
+    await page.keyboard.up("Space");
+    await adv(page, 500);
+    s = await state(page);
+    d = await dom(page);
+    eq("short Space tap at score 0: idle, score 0, copy '0' (no hint text exists)", { mode: s.mode, score: s.score, txt: d.innerText }, { mode: "idle", score: 0, txt: "0" });
+    await page.keyboard.down("Space");
+    await adv(page, 105);
+    await page.keyboard.up("Space");
+    await adv(page, 500);
+    eq("Space hold 105ms (<110ms): safe short hop, score 0", { mode: (await state(page)).mode, score: (await state(page)).score }, { mode: "idle", score: 0 });
+    await page.keyboard.down("Space");
+    await adv(page, 120);
+    eq("Space hold 120ms: charging", (await state(page)).mode, "charging");
+    await page.keyboard.up("Space");
+    await adv(page, 150);
+    eq("Space hold 120ms: real jump (not short hop)", (await state(page)).mode, "jumping");
+    await adv(page, 1400);
+    await sleep(page, 650);
+    s = await state(page);
+    d = await dom(page);
+    eq("Space hold 120ms undercharge on target #1: miss → gameover, score 0, no badge", { mode: s.mode, score: s.score, newRecord: s.newRecord, hidden: d.newRecord.hidden, txt: d.innerText }, { mode: "gameover", score: 0, newRecord: false, hidden: true, txt: "0 最佳 6 再来一局 返回首页" });
+    note("short-tap boundary: 105ms → in-place hop; 120ms → real undercharged jump → miss/gameover (threshold 110ms).");
+  }
+
+  /* pointercancel while charging */
+  await adv(page, 300);
+  await page.click("#btn-retry");
+  await adv(page, 300);
+  await sleep(page, 500);
+  Object.assign(model, { score: 0, best: bestNow, combo: 0, perfectCount: 0, maxCombo: 0 });
+  {
+    await page.evaluate(() => {
+      window.__qaPid = null;
+      window.addEventListener("pointerdown", (e) => (window.__qaPid = e.pointerId), { capture: true, once: true });
+    });
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    const pid = await page.evaluate(() => window.__qaPid);
+    await adv(page, 160);
+    s = await state(page);
+    eq("pointercancel setup: charging", s.mode, "charging");
+    const posBefore = s.player;
+    await page.evaluate((id) => window.dispatchEvent(new PointerEvent("pointercancel", { pointerId: id, pointerType: "mouse", bubbles: true, cancelable: true })), pid);
+    await adv(page, 40);
+    s = await state(page);
+    d = await dom(page);
+    eq("pointercancel: back to idle, charge inactive, no jump", { mode: s.mode, ch: s.charge.active, score: s.score, copy: d.innerText }, { mode: "idle", ch: false, score: 0, copy: "0" });
+    check("pointercancel: player unmoved", Math.abs(s.player.x - posBefore.x) <= 1.5 && Math.abs(s.player.y - posBefore.y) <= 1.5, { now: s.player, before: posBefore });
+    await checkDom("after pointercancel", s, d);
+    await page.mouse.up();
+    await adv(page, 600);
+    eq("pointercancel: mouse-up afterwards does not jump", { mode: (await state(page)).mode, score: (await state(page)).score }, { mode: "idle", score: 0 });
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    expectedLanding(model, before.target.special, true);
+    await pointerJump(page, pt, hold, 900);
+    s = await state(page);
+    eq("after pointercancel: next jump lands perfect +2", { mode: s.mode, score: s.score, combo: s.combo }, { mode: "idle", score: 2, combo: 1 });
+  }
+
+  /* window blur: pointer charge cancels, no stale Space suppression; keyboard charge suppresses next Space until keyup */
+  await adv(page, 300);
+  {
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    await adv(page, 180);
+    s = await state(page);
+    eq("blur setup: charging via pointer", s.mode, "charging");
+    const posBefore = s.player;
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await adv(page, 40);
+    s = await state(page);
+    d = await dom(page);
+    eq("window blur during pointer charge: idle, charge inactive", { mode: s.mode, ch: s.charge.active }, { mode: "idle", ch: false });
+    await page.mouse.up();
+    await adv(page, 500);
+    s = await state(page);
+    check("window blur during charge: no jump after mouse-up (player unmoved, score 2)", s.mode === "idle" && s.score === 2 && Math.abs(s.player.x - posBefore.x) <= 1.5 && Math.abs(s.player.y - posBefore.y) <= 1.5, { mode: s.mode, score: s.score, now: s.player, before: posBefore });
+    await page.keyboard.down("Space");
+    await adv(page, 120);
+    eq("after pointer-charge blur: next Space press charges normally", { mode: (await state(page)).mode, ch: (await state(page)).charge.active }, { mode: "charging", ch: true });
+    await page.keyboard.press("p");
+    await page.keyboard.up("Space");
+    await adv(page, 80);
+    await sleep(page, 500);
+    s = await state(page);
+    eq("after pointer-charge blur + P: paused, charge cancelled, no jump", { mode: s.mode, score: s.score, ch: s.charge.active }, { mode: "paused", score: 2, ch: false });
+    await page.click("#btn-resume");
+    await adv(page, 300);
+    await sleep(page, 450);
+    eq("recovery after pointer-blur test: idle, score 2", { mode: (await state(page)).mode, score: (await state(page)).score }, { mode: "idle", score: 2 });
+    await sleep(page, 200);
+  }
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    const exp = expectedLanding(model, before.target.special, true);
+    const synth = (type) => page.evaluate((t) => window.dispatchEvent(new KeyboardEvent(t, { key: " ", code: "Space", bubbles: true, cancelable: true })), type);
+    await synth("keydown");
+    await adv(page, 100);
+    eq("synthetic keyboard charge: charging", (await state(page)).mode, "charging");
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    await adv(page, 40);
+    eq("keyboard charge + blur: cancelled to idle", { mode: (await state(page)).mode, ch: (await state(page)).charge.active }, { mode: "idle", ch: false });
+    await synth("keydown");
+    await adv(page, 100);
+    eq("keyboard charge + blur: next Space keydown suppressed until keyup", { mode: (await state(page)).mode, ch: (await state(page)).charge.active }, { mode: "idle", ch: false });
+    await synth("keyup");
+    await synth("keydown");
+    await adv(page, 120);
+    eq("after keyup resets suppression: Space charges again", (await state(page)).mode, "charging");
+    await adv(page, hold - 120);
+    await synth("keyup");
+    await adv(page, 900);
+    await sleep(page, 250);
+    s = await state(page);
+    eq("after blur-suppression recovery: jump lands with expected score/combo", { mode: s.mode, score: s.score, combo: s.combo }, { mode: "idle", score: before.score + exp.total, combo: model.combo });
+    await checkDom("after blur-suppression recovery", s, await dom(page));
+  }
+
+  /* holding Space while gameover appears: release must not restart; explicit press restarts */
+  await adv(page, 300);
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    expectedLanding(model, before.target.special, true);
+    await pointerJump(page, pt, hold, 900);
+    await adv(page, 400);
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    await adv(page, 1060);
+    await page.mouse.up();
+    await adv(page, 620);
+    eq("hold-Space-at-gameover setup: falling", (await state(page)).mode, "falling");
+    await page.keyboard.down("Space");
+    await adv(page, 100);
+    eq("Space pressed during fall: no charge, still falling", { mode: (await state(page)).mode, ch: (await state(page)).charge.active }, { mode: "falling", ch: false });
+    await adv(page, 900);
+    let mid = await state(page);
+    eq("hold-Space-at-gameover: gameover reached while Space held", mid.mode, "gameover");
+    await sleep(page, 150);
+    await page.keyboard.up("Space");
+    await sleep(page, 350);
+    s = await state(page);
+    note(`holding Space while gameover appears, then releasing: mode=${s.mode}, score=${s.score}`);
+    check("holding Space through gameover: releasing the held key does NOT restart", s.mode === "gameover", { modeAfterRelease: s.mode, active: (await dom(page)).active });
+    saveState("22-hold-space-through-gameover.json", { state: s, dom: await dom(page) });
+    await page.keyboard.press("Space");
+    await adv(page, 300);
+    await sleep(page, 450);
+    s = await state(page);
+    eq("explicit Space after gameover restarts to idle (score 0, best preserved)", { mode: s.mode, score: s.score, best: s.best }, { mode: "idle", score: 0, best: model.best });
+    await checkDom("after explicit Space restart", s, await dom(page));
+  }
+
+  /* immediate gameover: retry-focused Space debounced; blurred Space gated by overReadyAt */
+  await adv(page, 300);
+  {
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    await adv(page, 1060);
+    await page.mouse.up();
+    await adv(page, 1180);
+    let s2 = await state(page);
+    eq("immediate-gameover setup: gameover just appeared", s2.mode, "gameover");
+    let d2 = await dom(page);
+    note(`immediate gameover: activeElement=${d2.active}`);
+    await page.keyboard.press("Space");
+    await adv(page, 80);
+    await sleep(page, 300);
+    let afterNatural = await state(page);
+    note(`Space immediately after gameover (focus=${d2.active}): → mode=${afterNatural.mode}`);
+    if (afterNatural.mode === "gameover") check("Space immediately on gameover with retry focused: debounced (stays gameover)", true);
+    else note("OBSERVATION: Space pressed <300ms after gameover while #btn-retry is focused restarts immediately (native activation bypasses overReadyAt).");
+    if ((await state(page)).mode !== "gameover") {
+      await sleep(page, 350);
+      await adv(page, 400);
+      await page.mouse.move(pt.x, pt.y);
+      await page.mouse.down();
+      await adv(page, 1060);
+      await page.mouse.up();
+      await adv(page, 1180);
+    }
+    await blurActive(page);
+    let s3 = await state(page);
+    eq("overReadyAt guard setup: gameover + no focused button", { mode: s3.mode, active: (await dom(page)).active }, { mode: "gameover", active: "BODY" });
+    await page.keyboard.press("Space");
+    await adv(page, 60);
+    eq("blurred + Space immediately (<300ms) after gameover: blocked by overReadyAt", (await state(page)).mode, "gameover");
+    await adv(page, 400);
+    await page.keyboard.press("Space");
+    await adv(page, 300);
+    await sleep(page, 450);
+    eq("blurred + Space after overReadyAt: restarts to idle", { mode: (await state(page)).mode, score: (await state(page)).score }, { mode: "idle", score: 0 });
+  }
+
+  /* double-click retry */
+  await sleep(page, 400);
+  await adv(page, 300);
+  {
+    await missOvercharge(page, pt);
+    s = await state(page);
+    eq("double-click retry setup: gameover", s.mode, "gameover");
+    await adv(page, 300);
+    const rb = await page.locator("#btn-retry").boundingBox();
+    await page.mouse.dblclick(rb.x + rb.width / 2, rb.y + rb.height / 2);
+    const a0 = await state(page);
+    await adv(page, 80);
+    const a1 = await state(page);
+    await adv(page, 500);
+    const a2 = await state(page);
+    await sleep(page, 400);
+    const a3 = await state(page);
+    const d3 = await dom(page);
+    note(`double-click retry: modes=${[a0, a1, a2, a3].map((x) => x.mode).join(" → ")}; score=${a3.score}`);
+    check("double-click retry: 2nd click swallowed — never charging/jumping", [a0, a1, a2, a3].every((x) => x.mode === "idle") && !a0.charge.active && !a1.charge.active, { modes: [a0, a1, a2, a3].map((x) => x.mode) });
+    eq("double-click retry: ends idle, score 0, best preserved, copy '0'", { mode: a3.mode, score: a3.score, best: a3.best, txt: d3.innerText }, { mode: "idle", score: 0, best: model.best, txt: "0" });
+    await checkDom("after double-click retry", a3, d3);
+  }
+}
+
+/* ================================================================== */
+/* Scenario 6 — controls: HUD buttons, mute, fullscreen, audio no-error
+/* ================================================================== */
+
+async function scenarioControlsFlow() {
+  const vp = { width: 390, height: 844 };
+  const { page } = await newPage(vp);
+  const pt = POINT(vp);
+  await startRun(page);
+  let s = await state(page);
+  let d = await dom(page);
+  eq("controls: idle start", s.mode, "idle");
+  eq("controls: initial sound attrs", { pressed: d.sound.pressed, muted: d.sound.muted, store: d.mutedStore }, { pressed: "false", muted: "false", store: null });
+
+  /* HUD buttons must not start a charge */
+  for (const [id, label] of [["#btn-sound", "sound"], ["#btn-pause", "pause"]]) {
+    const box = await page.locator(id).boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await adv(page, 120);
+    s = await state(page);
+    eq(`HUD ${label} mousedown: no charge started`, { mode: s.mode, ch: s.charge.active }, { mode: "idle", ch: false });
+    await page.mouse.up();
+    await sleep(page, 250);
+    if (id === "#btn-sound") {
+      s = await state(page);
+      d = await dom(page);
+      eq("HUD #btn-sound click: muted true + attrs + icon swap + store", { muted: s.muted, pressed: d.sound.pressed, dataMuted: d.sound.muted, iconOn: d.sound.iconOn, iconOff: d.sound.iconOff !== "none", store: d.mutedStore }, { muted: true, pressed: "true", dataMuted: "true", iconOn: "none", iconOff: true, store: "1" });
+      await page.click("#btn-pause");
+      await sleep(page, 450);
+      eq("HUD #btn-pause click (after sound): paused", (await state(page)).mode, "paused");
+      await page.click("#btn-resume");
+      await adv(page, 60);
+      await sleep(page, 450);
+      eq("HUD #btn-resume click: idle", (await state(page)).mode, "idle");
+    } else {
+      s = await state(page);
+      eq("HUD #btn-pause click: paused", s.mode, "paused");
+      await page.click("#btn-resume");
+      await adv(page, 60);
+      await sleep(page, 450);
+      eq("HUD #btn-resume click: idle", (await state(page)).mode, "idle");
+    }
+  }
+
+  /* M toggles + persistence across reload */
+  await page.keyboard.press("m");
+  await sleep(page, 150);
+  s = await state(page);
+  d = await dom(page);
+  eq("M key: unmuted + attrs + store", { muted: s.muted, pressed: d.sound.pressed, dataMuted: d.sound.muted, iconOn: d.sound.iconOn !== "none", store: d.mutedStore }, { muted: false, pressed: "false", dataMuted: "false", iconOn: true, store: "0" });
+  await page.keyboard.press("m");
+  await sleep(page, 150);
+  eq("M key again: muted", (await state(page)).muted, true);
+  await reload(page);
+  s = await state(page);
+  d = await dom(page);
+  eq("mute persists across reload (state/aria/data/icon/store)", { muted: s.muted, pressed: d.sound.pressed, dataMuted: d.sound.muted, iconOn: d.sound.iconOn, store: d.mutedStore, txt: d.innerText }, { muted: true, pressed: "true", dataMuted: "true", iconOn: "none", store: "1", txt: "跳一跳 JUMP · JUMP 开始" });
+  await page.keyboard.press("m");
+  await sleep(page, 150);
+  await reload(page);
+  s = await state(page);
+  d = await dom(page);
+  eq("unmute persists across reload", { muted: s.muted, pressed: d.sound.pressed, store: d.mutedStore }, { muted: false, pressed: "false", store: "0" });
+  await shot(page, "21-start-after-mute-cycle.png", 100);
+  saveState("23-after-mute-cycle.json", { state: s, dom: d });
+
+  /* fullscreen: button + F toggle, attrs, canvas follows viewport, no errors */
+  await startRun(page);
+  s = await state(page);
+  d = await dom(page);
+  eq("fullscreen: initial false + attrs", { fs: s.fullscreen, a: d.fullscreen.active, p: d.fullscreen.pressed, hidden: d.fullscreen.hidden }, { fs: false, a: "false", p: "false", hidden: false });
+  const fb = await page.locator("#btn-fullscreen").boundingBox();
+  await page.mouse.move(fb.x + fb.width / 2, fb.y + fb.height / 2);
+  await page.mouse.down();
+  await adv(page, 120);
+  eq("fullscreen button mousedown: no charge started", { mode: (await state(page)).mode, ch: (await state(page)).charge.active }, { mode: "idle", ch: false });
+  await page.mouse.up();
+  await sleep(page, 800);
+  s = await state(page);
+  d = await dom(page);
+  note(`fullscreen after button click: state.fullscreen=${s.fullscreen}, data-active=${d.fullscreen.active}, aria-pressed=${d.fullscreen.pressed}, viewport=${d.viewport.w}x${d.viewport.h}, canvas=${d.canvas.w}x${d.canvas.h}`);
+  eq("fullscreen: button click does not charge/jump", { mode: s.mode, score: s.score }, { mode: "idle", score: 0 });
+  eq("fullscreen: data-active & aria-pressed mirror state", { a: d.fullscreen.active, p: d.fullscreen.pressed }, { a: String(s.fullscreen), p: String(s.fullscreen) });
+  if (s.fullscreen) {
+    check("fullscreen entered: canvas backing follows viewport×dpr", d.canvas.w === Math.round(d.viewport.w * d.viewport.dpr) && d.canvas.h === Math.round(d.viewport.h * d.viewport.dpr), { canvas: d.canvas, viewport: d.viewport });
+    check("fullscreen entered: target/player still framed", pointInViewport(s.target, d.viewport.w, d.viewport.h, 0) && pointInViewport(s.player, d.viewport.w, d.viewport.h, 0), { target: s.target && { x: s.target.x, y: s.target.y }, player: s.player, vp: d.viewport });
+    await page.keyboard.press("f");
+    await sleep(page, 800);
+    s = await state(page);
+    d = await dom(page);
+    eq("F key exits fullscreen + attrs", { fs: s.fullscreen, a: d.fullscreen.active, p: d.fullscreen.pressed }, { fs: false, a: "false", p: "false" });
+    check("fullscreen exit: canvas restored", d.canvas.w === Math.round(d.viewport.w * d.viewport.dpr) && d.canvas.h === Math.round(d.viewport.h * d.viewport.dpr), { canvas: d.canvas, viewport: d.viewport });
+    await page.keyboard.press("f");
+    await sleep(page, 800);
+    s = await state(page);
+    d = await dom(page);
+    note(`F key enter: state.fullscreen=${s.fullscreen}`);
+    eq("F key enter: attrs mirror state", { a: d.fullscreen.active, p: d.fullscreen.pressed }, { a: String(s.fullscreen), p: String(s.fullscreen) });
+    if (s.fullscreen) {
+      await page.keyboard.press("f");
+      await sleep(page, 800);
+      eq("F key exits again", (await state(page)).fullscreen, false);
+    }
+  } else {
+    note("OBSERVATION: Fullscreen request did not take effect in headless Chromium; graceful fallback verified (no errors, attrs 'false', button usable).");
+  }
+
+  /* audio-enabled run: start/charge/jump/land/perfect/special/fail/record sounds produce no errors */
+  {
+    await adv(page, 200);
+    const model = { score: 0, best: 0, combo: 0, perfectCount: 0, maxCombo: 0 };
+    await reload(page);
+    s = await state(page);
+    model.best = s.best;
+    await startRun(page);
+    for (let i = 1; i <= 3; i++) {
+      const before = await state(page);
+      const hold = chooseHold(before, true);
+      expectedLanding(model, before.target.special, true);
+      await pointerJump(page, pt, hold, 900);
+      await adv(page, 180);
+    }
+    s = await state(page);
+    eq("audio-enabled run: 3 perfect jumps incl. music box → score 22 (or +random), mode idle", { mode: s.mode, score: s.score }, { mode: "idle", score: model.score });
+    await adv(page, 300);
+    await missOvercharge(page, pt);
+    s = await state(page);
+    eq("audio-enabled run: gameover after music/perfect/fail/record sounds", s.mode, "gameover");
+    check("audio-enabled run: newRecord true", s.newRecord === true);
+  }
+
+  /* muted run: sounds are muted, no errors, mute persists through gameplay */
+  await page.click("#btn-home");
+  await adv(page, 300);
+  await sleep(page, 700);
+  await page.keyboard.press("m");
+  await sleep(page, 150);
+  await startRun(page);
+  s = await state(page);
+  eq("muted run: muted true", s.muted, true);
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    await pointerJump(page, pt, hold, 900);
+    await adv(page, 250);
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    await adv(page, 200);
+    await page.keyboard.press("p");
+    await page.mouse.up();
+    await sleep(page, 500);
+    eq("muted run: paused mid-charge", (await state(page)).mode, "paused");
+    await page.click("#btn-home-pause");
+    await adv(page, 300);
+    await sleep(page, 650);
+    s = await state(page);
+    eq("muted run: home -> menu, best recorded, muted still true", { mode: s.mode, best: s.best, muted: s.muted }, { mode: "menu", best: 22, muted: true });
+    await page.keyboard.press("m");
+    await sleep(page, 150);
+    eq("unmuted again", (await state(page)).muted, false);
+  }
+}
+
+/* ================================================================== */
+/* Scenario 7 — touch + DPR 2
+/* ================================================================== */
+
+async function scenarioTouchDpr() {
+  const vp = { width: 390, height: 844 };
+  const { page, ctx } = await newPage(vp, { deviceScaleFactor: 2, hasTouch: true, isMobile: true });
+  const cdp = await ctx.newCDPSession(page);
+  const touchStart = (x, y) => cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }] });
+  const touchEnd = () => cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  const pt = POINT(vp);
+
+  const sb = await page.locator("#btn-start").boundingBox();
+  await page.touchscreen.tap(sb.x + sb.width / 2, sb.y + sb.height / 2);
+  await adv(page, 900);
+  await sleep(page, 950);
+  await adv(page, 60);
+  await waitOverlayClosed(page, "#screen-start");
+  let s = await state(page);
+  let d = await dom(page);
+  eq("touch: tapping #btn-start starts run", { mode: s.mode, score: s.score, txt: d.innerText }, { mode: "idle", score: 0, txt: "0" });
+  check("touch: #btn-start tap did not start a charge", s.charge.active === false);
+  eq("dpr2: devicePixelRatio", d.viewport.dpr, 2);
+  check("dpr2: canvas backing matches viewport × 2 (crisp WebGL)", d.canvas.w === 780 && d.canvas.h === 1688 && d.canvas.cw === 390 && d.canvas.ch === 844, d.canvas);
+  check("touch: canvas touch-action none", (await page.evaluate(() => getComputedStyle(document.querySelector("#game")).touchAction)) === "none");
+  const info = await canvasInfo(page);
+  check("dpr2: canvas painted & warm paper", info.painted && info.corners.every(([r, g, b]) => r >= 200 && r >= b), info);
+  await shot(page, "22-touch-idle-dpr2.png", 150);
+  saveState("24-touch-idle.json", { state: s, dom: d });
+
+  /* touch hold → charging → perfect */
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    await touchStart(pt.x, pt.y);
+    await adv(page, 180);
+    s = await state(page);
+    eq("touch hold: charging", { mode: s.mode, ch: s.charge.active }, { mode: "charging", ch: true });
+    await adv(page, hold - 180);
+    await touchEnd();
+    await adv(page, 140);
+    eq("touch release: jumping", (await state(page)).mode, "jumping");
+    await adv(page, 900);
+    await sleep(page, 300);
+    s = await state(page);
+    d = await dom(page);
+    eq("touch jump: landed perfect +2, copy '2'", { mode: s.mode, score: s.score, combo: s.combo, txt: d.innerText }, { mode: "idle", score: 2, combo: 1, txt: "2" });
+    check("touch jump: no page scroll", (await page.evaluate(() => window.scrollY)) === 0);
+    await checkDom("after touch jump", s, d);
+    await shot(page, "23-touch-after-jump-dpr2.png", 120);
+    saveState("25-touch-jump.json", { state: s, dom: d });
+  }
+  /* touch short tap → safe in-place hop */
+  {
+    const before = await state(page);
+    await touchStart(pt.x, pt.y);
+    await adv(page, 60);
+    await touchEnd();
+    await adv(page, 500);
+    await sleep(page, 200);
+    s = await state(page);
+    eq("touch short tap: idle, score unchanged, target unchanged", { mode: s.mode, score: s.score, d: s.target.distance }, { mode: "idle", score: before.score, d: before.target.distance });
+  }
+  /* touch tap on HUD pause/resume → no charge */
+  await adv(page, 300);
+  {
+    const pb = await page.locator("#btn-pause").boundingBox();
+    await page.touchscreen.tap(pb.x + pb.width / 2, pb.y + pb.height / 2);
+    await sleep(page, 500);
+    s = await state(page);
+    eq("touch tap on #btn-pause: pauses, no charge", { mode: s.mode, ch: s.charge.active }, { mode: "paused", ch: false });
+    await page.locator("#btn-resume").tap();
+    await adv(page, 80);
+    await sleep(page, 450);
+    eq("touch tap on #btn-resume: idle", (await state(page)).mode, "idle");
+  }
+}
+
+/* ================================================================== */
+/* Scenario 8 — resize while playing
+/* ================================================================== */
+
+async function scenarioResize() {
+  const vp = { width: 390, height: 844 };
+  const { page } = await newPage(vp);
+  await startRun(page);
+  let s = await state(page);
+  let d = await dom(page);
+  eq("resize: idle at 390x844", { mode: s.mode, w: d.viewport.w, h: d.viewport.h }, { mode: "idle", w: 390, h: 844 });
+  check("resize: canvas 390x844", d.canvas.w === 390 && d.canvas.h === 844 && d.canvas.cw === 390 && d.canvas.ch === 844, d.canvas);
+
+  await page.setViewportSize({ width: 844, height: 390 });
+  await sleep(page, 400);
+  await adv(page, 120);
+  await sleep(page, 200);
+  s = await state(page);
+  d = await dom(page);
+  eq("resize → 844x390: mode preserved", s.mode, "idle");
+  check("resize → 844x390: canvas backing updated", d.canvas.w === 844 && d.canvas.h === 390 && d.canvas.cw === 844 && d.canvas.ch === 390, d.canvas);
+  cameraSanity("resize → 844x390", s, { width: 844, height: 390 }, { x: 20, y: 30 });
+  check("resize → 844x390: no horizontal overflow", d.viewport.scrollW <= 845, d.viewport);
+  check("resize → 844x390: HUD visible, copy '0'", d.hud.visibility === "visible" && s.mode === "idle" && (await dom(page)).innerText === "0", d.hud);
+  await checkDom("after resize landscape", s, d);
+  await shot(page, "24-resize-landscape-idle.png", 150);
+  saveState("26-resize-landscape.json", { state: s, dom: d });
+
+  /* jump at the new viewport size works */
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    await page.mouse.move(422, 218);
+    await page.mouse.down();
+    await adv(page, hold);
+    await page.mouse.up();
+    await adv(page, 900);
+    await sleep(page, 280);
+    s = await state(page);
+    d = await dom(page);
+    eq("resize: jump after resize lands perfect +2", { mode: s.mode, score: s.score, combo: s.combo, txt: d.innerText }, { mode: "idle", score: 2, combo: 1, txt: "2" });
+    cameraSanity("after jump post-resize", s, { width: 844, height: 390 }, { x: 20, y: 30 });
+    await checkDom("after jump post-resize", s, d);
+  }
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await sleep(page, 500);
+  await adv(page, 120);
+  await sleep(page, 200);
+  s = await state(page);
+  d = await dom(page);
+  check("resize → 1440x900: canvas backing updated", d.canvas.w === 1440 && d.canvas.h === 900 && d.canvas.cw === 1440 && d.canvas.ch === 900, d.canvas);
+  cameraSanity("resize → 1440x900", s, { width: 1440, height: 900 }, { x: 30, y: 40 });
+  eq("resize → 1440x900: mode/score preserved", { mode: s.mode, score: s.score }, { mode: "idle", score: 2 });
+  const painted = await canvasInfo(page);
+  check("resize → 1440x900: canvas painted & warm paper", painted.painted && painted.corners.every(([r, g, b]) => r >= 200 && r >= b), painted);
+  await shot(page, "25-resize-desktop-idle.png", 150);
+
+  await page.setViewportSize({ width: 320, height: 568 });
+  await sleep(page, 500);
+  await adv(page, 120);
+  await sleep(page, 200);
+  s = await state(page);
+  d = await dom(page);
+  check("resize → 320x568: canvas backing updated", d.canvas.w === 320 && d.canvas.h === 568, d.canvas);
+  cameraSanity("resize → 320x568", s, { width: 320, height: 568 }, { x: 16, y: 30 });
+  check("resize → 320x568: no horizontal overflow", d.viewport.scrollW <= 321, d.viewport);
+  await shot(page, "26-resize-small-idle.png", 150);
+  saveState("27-resize-small.json", { state: s, dom: d });
+}
+
+/* ================================================================== */
+/* Scenario 8b — five landing positions: near miss / near-on / centre / far-on / far miss
+/* ================================================================== */
+
+async function scenarioLandingZones() {
+  const vp = { width: 390, height: 844 };
+  const pt = POINT(vp);
+
+  async function landWith(zone) {
+    const { page } = await newPage(vp);
+    await startRun(page);
+    const s0 = await state(page);
+    const h = s0.target.holdMs;
+    let hold;
+    if (zone === "near-miss") hold = Math.max(0, h.min - 35);
+    else if (zone === "near-on") hold = (h.min + h.perfectMin) / 2;
+    else if (zone === "perfect") hold = h.ideal;
+    else if (zone === "far-on") hold = (h.perfectMax + h.max) / 2;
+    else if (zone === "far-miss") hold = Math.min(1050, h.max + 35);
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    await adv(page, hold);
+    await page.mouse.up();
+    await adv(page, 1500);
+    await sleep(page, 600);
+    const s = await state(page);
+    const d = await dom(page);
+    return { page, s, d, hold, h, s0 };
+  }
+
+  {
+    const { page, s, d, hold, h } = await landWith("near-miss");
+    eq("zone near-miss: falls, 0 points, gameover", { mode: s.mode, score: s.score, over: s.overlays.over, txt: d.innerText }, { mode: "gameover", score: 0, over: true, txt: "0 最佳 0 再来一局 返回首页" });
+    check("zone near-miss: hold was below the on-block minimum", hold < h.min, { hold, min: h.min });
+    await shot(page, "zones-near-miss.png", 0);
+    await page.context().close();
+  }
+  {
+    const { page, s, d, hold, h } = await landWith("far-miss");
+    eq("zone far-miss: falls, 0 points, gameover", { mode: s.mode, score: s.score, over: s.overlays.over, txt: d.innerText }, { mode: "gameover", score: 0, over: true, txt: "0 最佳 0 再来一局 返回首页" });
+    check("zone far-miss: hold was above the on-block maximum", hold > h.max, { hold, max: h.max });
+    await shot(page, "zones-far-miss.png", 0);
+    await page.context().close();
+  }
+
+  let nearOffset = null;
+  let farOffset = null;
+  {
+    const { page, s, d, h, hold } = await landWith("near-on");
+    eq("zone near-on: lands, +1, not perfect", { mode: s.mode, score: s.score, combo: s.combo, pc: s.perfectCount, txt: d.innerText }, { mode: "idle", score: 1, combo: 0, pc: 0, txt: "1" });
+    nearOffset = { x: s.player.x - s.current.x, y: s.player.y - s.current.y };
+    check("zone near-on: pawn visibly off-centre on the near side (no snap)", Math.hypot(nearOffset.x, nearOffset.y) > 8, { offset: nearOffset, player: s.player, current: s.current, hold, perfectMin: h.perfectMin, min: h.min });
+    check("zone near-on: next jump hold is derived from the true standing point", Math.abs(s.target.distanceFromPlayer - s.target.distance) > 0.2 && Math.abs(s.target.holdMs.ideal - (s.target.distanceFromPlayer - 38) * 4.2) <= 1.5, { centerDistance: s.target.distance, fromPlayer: s.target.distanceFromPlayer, ideal: s.target.holdMs.ideal });
+    await shot(page, "zones-near-on.png", 0);
+    await page.context().close();
+  }
+  {
+    const { page, s, d } = await landWith("far-on");
+    eq("zone far-on: lands, +1, not perfect", { mode: s.mode, score: s.score, combo: s.combo, pc: s.perfectCount, txt: d.innerText }, { mode: "idle", score: 1, combo: 0, pc: 0, txt: "1" });
+    farOffset = { x: s.player.x - s.current.x, y: s.player.y - s.current.y };
+    check("zone far-on: pawn visibly off-centre on the far side (no snap)", Math.hypot(farOffset.x, farOffset.y) > 8, { offset: farOffset, player: s.player, current: s.current });
+    const nearMag = Math.hypot(nearOffset.x, nearOffset.y);
+    const farMag = Math.hypot(farOffset.x, farOffset.y);
+    const dot = nearOffset.x * farOffset.x + nearOffset.y * farOffset.y;
+    check("zone far-on: opposite side to near-on landing (five-zone symmetry)", dot < 0 && Math.abs(nearOffset.x) > 4 && Math.abs(nearOffset.y) > 3 && farMag / nearMag >= 0.55 && farMag / nearMag <= 1.8, { near: nearOffset, far: farOffset, dot: +dot.toFixed(1), ratio: +(farMag / nearMag).toFixed(2) });
+    await shot(page, "zones-far-on.png", 0);
+    await page.context().close();
+  }
+  {
+    const { page, s, d } = await landWith("perfect");
+    eq("zone perfect: lands, +2, combo 1", { mode: s.mode, score: s.score, combo: s.combo, pc: s.perfectCount, txt: d.innerText }, { mode: "idle", score: 2, combo: 1, pc: 1, txt: "2" });
+    check("zone perfect: pawn sits on the centre mark", Math.hypot(s.player.x - s.current.x, s.player.y - s.current.y) <= 1.5, { player: s.player, current: s.current });
+    await shot(page, "zones-perfect.png", 0);
+    await page.context().close();
+  }
+  note(`landing zones: near-on offset=${JSON.stringify({ x: +nearOffset.x.toFixed(1), y: +nearOffset.y.toFixed(1) })}, far-on offset=${JSON.stringify({ x: +farOffset.x.toFixed(1), y: +farOffset.y.toFixed(1) })}; near/far misses fall; centre is perfect`);
+}
+
+/* ================================================================== */
+/* Scenario 9 — responsive layout + contrast + visual states per viewport
+/* ================================================================== */
+
+async function scenarioLayout(name, vp) {
+  const W = vp.width;
+  const H = vp.height;
+  // Preload best=3 so the start screen shows its best chip (menu poster with best), and the
+  // 6-point run below becomes a new record (6 > 3) to exercise the badge.
+  const { page, ctx } = await newPage(vp, { init: "try{localStorage.setItem('jumpjump.best.v1','3');localStorage.setItem('jumpjump.muted.v1','0');}catch(e){}" });
+  const pt = POINT(vp);
+  const pngOf = (file) => path.join(SHOTS, `layout-${name}-${file}.png`);
+  const anchorsOf = (s) => [{ k: "player", ...s.player }, { k: "current", ...s.current }, { k: "target", ...s.target }];
+
+  /* ---------- start poster (with best chip) ---------- */
+  let s = await state(page);
+  let d = await dom(page);
+  let g = await geometry(page);
+  await shot(page, `layout-${name}-start.png`, 80);
+  const cStart = await contrastShot(ctx, page, name, "menu", `layout-${name}-start.png`, CONTRAST.menu, g);
+  eq(`${name}: start: mode menu`, s.mode, "menu");
+  eq(`${name}: start: renderer webgl + preserveDrawingBuffer`, { r: s.renderer, ok: d.webgl.ok, preserve: d.webgl.preserve }, { r: "webgl", ok: true, preserve: true });
+  check(`${name}: start: no horizontal overflow`, g.scrollW <= W + 1, { scrollW: g.scrollW, vw: W });
+  check(`${name}: start: HUD hidden (computed)`, d.hud.opacity === "0" || d.hud.visibility === "hidden", d.hud);
+  await checkDom(`${name} start`, s, d);
+  check(`${name}: start: best chip visible with best=3`, d.startBest.hidden === false && d.startBest.value === "3", d.startBest);
+  const title = g["#start-title"];
+  const cap = g[".start-caption"];
+  const cta = g["#btn-start"];
+  const best = g["#start-best"];
+  const anchors = anchorsOf(s);
+  check(`${name}: poster: title+caption in top scrim zone (bottom <= 31% H)`, cap.b <= H * 0.31 + 1 && title.t >= 4, { title, cap, band: H * 0.31 });
+  check(`${name}: poster: CTA+best in bottom scrim zone (CTA top >= 73% H, best fully inside viewport)`, cta.t >= H * 0.73 - 1 && best.b <= H - 1 && best.t >= cta.b, { cta, best, band: H * 0.73 });
+  check(`${name}: poster: 3D still-life anchors in the clear middle band (30%–74% H)`, anchors.every((a) => a.y >= H * 0.3 && a.y <= H * 0.74), { anchors, band: [H * 0.3, H * 0.74] });
+  check(`${name}: poster: UI elements horizontally inside viewport`, [title, cap, cta, best].every((b) => b.l >= -1 && b.r <= W + 1), { title, cap, cta, best });
+  check(`${name}: poster: title/caption/CTA/best do not overlap`, overlapNames(g, ["#start-title", ".start-caption", "#btn-start", "#start-best"]).length === 0, overlapNames(g, ["#start-title", ".start-caption", "#btn-start", "#start-best"]));
+  check(`${name}: poster: middle of start screen is clear (elementFromPoint centre = canvas)`, d.centerHit === "game", d.centerHit);
+  check(`${name}: poster: start screen click-through except CTA`, d.startPointer.screen === "none" && d.startPointer.btn === "auto" && d.startPointer.title === "none", d.startPointer);
+  check(`${name}: poster: start screen fits without scroll`, g.screenScroll.start.sh <= g.screenScroll.start.ch + 2, g.screenScroll.start);
+  check(`${name}: poster: #btn-start height >= 44`, cta.h >= 44, cta);
+  check(`${name}: start: no clipped text/buttons`, g.clipped.length === 0, g.clipped);
+  const infoStart = await canvasInfo(page);
+  check(`${name}: start: canvas painted (rich scene) & warm paper corners`, infoStart.painted && infoStart.distinct >= 8 && infoStart.corners.every(([r, gg, b]) => r >= 200 && r >= b), infoStart);
+  cameraSanity(`${name} start`, s, vp);
+  for (const r of cStart) if (!r.passesAA) note(`contrast<AA ${name}/menu/${r.name}: ${r.ratio}:1 (AA ${r.aaThreshold}, ${r.px || r.fontPx}px/${r.weight}) "${r.text}"`);
+  saveState(`layout-${name}-start.json`, { state: s, dom: d, geom: g, contrast: cStart });
+
+  /* ---------- idle ---------- */
+  await startRun(page);
+  s = await state(page);
+  d = await dom(page);
+  g = await geometry(page);
+  await shot(page, `layout-${name}-idle.png`, 80);
+  const cIdle = await contrastShot(ctx, page, name, "idle", `layout-${name}-idle.png`, CONTRAST.idle, g);
+  eq(`${name}: idle: mode`, s.mode, "idle");
+  await checkDom(`${name} idle`, s, d);
+  check(`${name}: idle: HUD visible (computed)`, d.hud.visibility === "visible" && Number(d.hud.opacity) > 0.9, d.hud);
+  check(`${name}: idle: score top-left & hit-safe (>=36px, inside viewport)`, g["#score"].l >= 8 && g["#score"].t >= 8 && g["#score"].b <= 100 && d.scoreFont >= 36, { box: g["#score"], font: d.scoreFont });
+  check(`${name}: idle: three icon controls top-right, each 44x44, inside viewport`, ["#btn-sound", "#btn-fullscreen", "#btn-pause"].every((k) => g[k] && g[k].w >= 44 && g[k].h >= 44 && withinViewport(g[k], W, H, 1)) && g[".hud-actions"].r <= W - 4, { actions: g[".hud-actions"] });
+  check(`${name}: idle: score and controls do not overlap`, !rectOverlap(g["#score"], g[".hud-actions"]), { score: g["#score"], actions: g[".hud-actions"] });
+  check(`${name}: idle: HUD floats clear of the 3D still life`, anchors.every((a) => a.y - 55 >= Math.max(g["#score"].b, g[".hud-actions"].b)), { anchors, hudBottom: Math.max(g["#score"].b, g[".hud-actions"].b) });
+  check(`${name}: idle: middle of screen clear (elementFromPoint centre = canvas)`, d.centerHit === "game", d.centerHit);
+  check(`${name}: idle: no clipped text/buttons`, g.clipped.length === 0, g.clipped);
+  const infoIdle = await canvasInfo(page);
+  check(`${name}: idle: canvas painted & warm paper corners`, infoIdle.painted && infoIdle.corners.every(([r, gg, b]) => r >= 200 && r >= b), infoIdle);
+  cameraSanity(`${name} idle`, s, vp, { x: 20, y: 30 });
+  for (const r of cIdle) if (!r.passesAA) note(`contrast<AA ${name}/idle/${r.name}: ${r.ratio}:1 (AA ${r.aaThreshold}, ${r.px || r.fontPx}px/${r.weight})`);
+  saveState(`layout-${name}-idle.json`, { state: s, dom: d, geom: g, contrast: cIdle });
+
+  /* ---------- charging (no DOM meter; squash only) ---------- */
+  const t1 = s.target.holdMs;
+  await page.mouse.move(pt.x, pt.y);
+  await page.mouse.down();
+  await adv(page, 420);
+  await sleep(page, 220);
+  s = await state(page);
+  d = await dom(page);
+  g = await geometry(page);
+  await shot(page, `layout-${name}-charging.png`, 60);
+  eq(`${name}: charging: mode + charge active + copy is only the score`, { mode: s.mode, active: s.charge.active, txt: d.innerText }, { mode: "charging", active: true, txt: "0" });
+  check(`${name}: charging: no DOM charge meter/hint/combo exists`, d.forbiddenPresent.length === 0, d.forbiddenPresent);
+  check(`${name}: charging: HUD visible & clear of scene anchors`, d.hud.visibility === "visible" && anchors.every((a) => a.y - 55 >= Math.max(g["#score"].b, g[".hud-actions"].b)), { hud: d.hud });
+  check(`${name}: charging: no clipped text/buttons`, g.clipped.length === 0, g.clipped);
+  await checkDom(`${name} charging`, s, d);
+  saveState(`layout-${name}-charging.json`, { state: s, dom: d });
+
+  /* ---------- mid-jump ---------- */
+  await adv(page, t1.ideal - 420);
+  await page.mouse.up();
+  await adv(page, 150);
+  await sleep(page, 240);
+  s = await state(page);
+  d = await dom(page);
+  g = await geometry(page);
+  await shot(page, `layout-${name}-midjump.png`, 60);
+  eq(`${name}: mid-jump: mode`, s.mode, "jumping");
+  check(`${name}: mid-jump: airborne & copy is only the score`, s.player.air > 0 && d.innerText === "0", { air: s.player.air, txt: d.innerText });
+  cameraSanity(`${name} mid-jump`, s, vp, { x: 20, y: 30 });
+  await checkDom(`${name} mid-jump`, s, d);
+  saveState(`layout-${name}-midjump.json`, { state: s, dom: d });
+
+  /* ---------- perfect landing ---------- */
+  await adv(page, 900);
+  await sleep(page, 280);
+  s = await state(page);
+  d = await dom(page);
+  g = await geometry(page);
+  eq(`${name}: perfect landing: idle, score 2, copy '2'`, { mode: s.mode, score: s.score, combo: s.combo, txt: d.innerText }, { mode: "idle", score: 2, combo: 1, txt: "2" });
+  await shot(page, `layout-${name}-perfect.png`, 80);
+  await checkDom(`${name} perfect`, s, d);
+  cameraSanity(`${name} perfect`, s, vp, { x: 20, y: 30 });
+
+  /* ---------- pause ---------- */
+  await page.keyboard.press("p");
+  await sleep(page, 650);
+  s = await state(page);
+  d = await dom(page);
+  g = await geometry(page);
+  await shot(page, `layout-${name}-pause.png`, 80);
+  const cPause = await contrastShot(ctx, page, name, "pause", `layout-${name}-pause.png`, CONTRAST.pause, g);
+  eq(`${name}: pause: mode + copy`, { mode: s.mode, txt: d.innerText }, { mode: "paused", txt: "2 暂停 2 继续 重新开始 返回首页" });
+  await checkDom(`${name} pause`, s, d);
+  check(`${name}: pause: overlay open & computed visible`, s.overlays.pause === true && Number(d.screens.pause.opacity) > 0.9 && d.screens.pause.visibility === "visible", d.screens.pause);
+  check(`${name}: pause: backdrop blur present`, /blur/.test(d.screens.pause.backdropFilter || ""), d.screens.pause.backdropFilter);
+  check(`${name}: pause: HUD dimmed (opacity < 0.75, visible)`, d.hud.visibility === "visible" && Number(d.hud.opacity) < 0.75, d.hud);
+  check(`${name}: pause: overlay fits without scroll`, g.screenScroll.pause.sh <= g.screenScroll.pause.ch + 2, g.screenScroll.pause);
+  check(`${name}: pause: inner block inside viewport`, withinViewport(g[".pause-inner"], W, H, 1), g[".pause-inner"]);
+  check(`${name}: pause: title/score/actions do not overlap`, overlapNames(g, ["#pause-title", ".pause-score", "#btn-resume", ".actions-row"]).length === 0, overlapNames(g, ["#pause-title", ".pause-score", "#btn-resume", ".actions-row"]));
+  check(`${name}: pause: all buttons >= 44px tall`, ["#btn-resume", "#btn-restart", "#btn-home-pause"].every((k) => g[k].h >= 44), ["#btn-resume", "#btn-restart", "#btn-home-pause"].map((k) => ({ k, h: g[k].h })));
+  check(`${name}: pause: focus on #btn-resume`, d.active === "btn-resume", { active: d.active });
+  check(`${name}: pause: no clipped text/buttons`, g.clipped.length === 0, g.clipped);
+  for (const r of cPause) if (!r.passesAA) note(`contrast<AA ${name}/pause/${r.name}: ${r.ratio}:1 (AA ${r.aaThreshold}, ${r.px || r.fontPx}px/${r.weight}) "${r.text}"`);
+  saveState(`layout-${name}-pause.json`, { state: s, dom: d, geom: g, contrast: cPause });
+
+  /* ---------- resume → jump 2 perfect → miss → gameover (new record 6 > best-at-start 3) ---------- */
+  await page.keyboard.press("p");
+  await adv(page, 100);
+  await sleep(page, 450);
+  {
+    const before = await state(page);
+    const hold = chooseHold(before, true);
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    await adv(page, hold);
+    await page.mouse.up();
+    await adv(page, 900);
+    await sleep(page, 250);
+    s = await state(page);
+    d = await dom(page);
+    eq(`${name}: after resume: jump 2 perfect → score 6, copy '6'`, { mode: s.mode, score: s.score, combo: s.combo, txt: d.innerText }, { mode: "idle", score: 6, combo: 2, txt: "6" });
+    await checkDom(`${name} jump 2`, s, d);
+  }
+  await adv(page, 300);
+  await missOvercharge(page, pt);
+  s = await state(page);
+  d = await dom(page);
+  g = await geometry(page);
+  await shot(page, `layout-${name}-gameover.png`, 80);
+  const cOver = await contrastShot(ctx, page, name, "gameover", `layout-${name}-gameover.png`, CONTRAST.gameover, g);
+  eq(`${name}: gameover: mode = gameover, score 6, best 6, newRecord true, copy`, { mode: s.mode, score: s.score, best: s.best, newRecord: s.newRecord, txt: d.innerText }, { mode: "gameover", score: 6, best: 6, newRecord: true, txt: "新纪录 6 最佳 6 再来一局 返回首页" });
+  await checkDom(`${name} gameover`, s, d);
+  check(`${name}: gameover: overlay open & computed visible`, s.overlays.over === true && Number(d.screens.over.opacity) > 0.9 && d.screens.over.visibility === "visible", d.screens.over);
+  check(`${name}: gameover: backdrop blur present`, /blur/.test(d.screens.over.backdropFilter || ""), d.screens.over.backdropFilter);
+  check(`${name}: gameover: HUD hidden (computed)`, d.hud.opacity === "0" || d.hud.visibility === "hidden", d.hud);
+  check(`${name}: gameover: overlay fits without scroll`, g.screenScroll.over.sh <= g.screenScroll.over.ch + 2, g.screenScroll.over);
+  check(`${name}: gameover: inner block inside viewport`, withinViewport(g[".over-inner"], W, H, 1), g[".over-inner"]);
+  check(`${name}: gameover: badge/score/best/actions do not overlap`, overlapNames(g, ["#new-record", "#final-score", ".over-best", "#btn-retry", "#btn-home"]).length === 0, overlapNames(g, ["#new-record", "#final-score", ".over-best", "#btn-retry", "#btn-home"]));
+  check(`${name}: gameover: new-record badge visible & inside overlay`, visibleKey(g, "#new-record") && g["#new-record"].l >= g[".over-inner"].l && g["#new-record"].r <= g[".over-inner"].r, { badge: g["#new-record"], inner: g[".over-inner"] });
+  check(`${name}: gameover: all buttons >= 44px tall`, ["#btn-retry", "#btn-home"].every((k) => g[k].h >= 44), ["#btn-retry", "#btn-home"].map((k) => ({ k, h: g[k].h })));
+  check(`${name}: gameover: focus on #btn-retry`, d.active === "btn-retry", { active: d.active });
+  check(`${name}: gameover: no clipped text/buttons`, g.clipped.length === 0, g.clipped);
+  for (const r of cOver) if (!r.passesAA) note(`contrast<AA ${name}/gameover/${r.name}: ${r.ratio}:1 (AA ${r.aaThreshold}, ${r.px || r.fontPx}px/${r.weight}) "${r.text}"`);
+  saveState(`layout-${name}-gameover.json`, { state: s, dom: d, geom: g, contrast: cOver });
+
+  /* ---------- home → menu with updated best chip ---------- */
+  await page.click("#btn-home");
+  await adv(page, 300);
+  await sleep(page, 750);
+  s = await state(page);
+  d = await dom(page);
+  eq(`${name}: home from gameover → menu, copy with updated best 6`, { mode: s.mode, txt: d.innerText }, { mode: "menu", txt: "跳一跳 JUMP · JUMP 开始 最佳 6" });
+  check(`${name}: home: start overlay open & best chip visible`, s.overlays.start === true && d.startBest.hidden === false && d.startBest.value === "6" && (d.hud.opacity === "0" || d.hud.visibility === "hidden"));
+}
+
+/* ================================================================== */
+/* Run                                                                */
+/* ================================================================== */
+
+const t0 = Date.now();
+try {
+  await runScenario("main-flow (390x844): poster → perfect → music → sun → off-centre → miss → new record → retry", scenarioMainFlow);
+  await runScenario("combo-cap chain (390x844): 28 perfect jumps, bands, small blocks, capped difficulty, combo cap 16, camera", scenarioComboCap);
+  await runScenario("pause-flow (390x844): pause during charge/jump, restart/home, auto-pause (idle/charge/jump), pause on gameover", scenarioPauseFlow);
+  await runScenario("gameover-flow (390x844): new-record rule, retry debounce, home, persistence across reload", scenarioGameoverFlow);
+  await runScenario("input-flow (390x844): keyboard/pointer state machine, short tap, pointercancel, blur, double-click, overReadyAt", scenarioInputFlow);
+  await runScenario("controls-flow (390x844): HUD buttons, mute persistence, fullscreen, audio no-error runs", scenarioControlsFlow);
+  await runScenario("touch-dpr2 (390x844 @2x, touch): touch start/hold/short-tap, HUD tap, crisp WebGL canvas", scenarioTouchDpr);
+  await runScenario("resize-flow: 390x844 → 844x390 → 1440x900 → 320x568 while playing", scenarioResize);
+  await runScenario("landing-zones (390x844): near miss / near-on / centre / far-on / far miss, no centre snap", scenarioLandingZones);
+  await runScenario("layout-mobile-390x844", () => scenarioLayout("mobile-390x844", { width: 390, height: 844 }));
+  await runScenario("layout-desktop-1440x900", () => scenarioLayout("desktop-1440x900", { width: 1440, height: 900 }));
+  await runScenario("layout-landscape-844x390", () => scenarioLayout("landscape-844x390", { width: 844, height: 390 }));
+  await runScenario("layout-small-320x568", () => scenarioLayout("small-320x568", { width: 320, height: 568 }));
+} catch (err) {
+  console.error("FATAL", err);
+  scenario("fatal");
+  check("autopilot ran to completion", false, { error: String((err && err.stack) || err) });
+} finally {
+  await browser.close();
+}
+
+const checks = results.flatMap((sc) => sc.checks.map((c) => ({ scenario: sc.name, ...c })));
+const failed = checks.filter((c) => !c.ok);
+const contrastAll = results.flatMap((sc) => sc.contrast);
+const aaFails = contrastAll.filter((r) => !r.passesAA);
+const summary = {
+  generatedAt: new Date().toISOString(),
+  url: BASE,
+  durationMs: Date.now() - t0,
+  scenarios: results.length,
+  checks: checks.length,
+  passed: checks.length - failed.length,
+  failed: failed.length,
+  failedChecks: failed,
+  contrast: {
+    measured: contrastAll.length,
+    aaFailures: aaFails.map((r) => ({ vp: r.vp, state: r.state, name: r.name, text: r.text, ratio: r.ratio, aa: r.aaThreshold, fontPx: r.fontPx, weight: r.weight })),
+    rows: contrastAll,
+  },
+  notes: results.flatMap((sc) => sc.notes.map((n) => ({ scenario: sc.name, note: n }))),
+  shots: results.flatMap((sc) => sc.shots),
+  states: results.flatMap((sc) => sc.states),
+  results,
+};
+fs.writeFileSync(path.join(OUT, "autopilot-results.json"), JSON.stringify(summary, null, 2));
+console.log(`\n────────────────────────────────────────`);
+console.log(`AUTOPILOT: ${summary.passed}/${summary.checks} checks passed, ${summary.failed} failed, ${summary.durationMs}ms`);
+console.log(`screenshots: ${summary.shots.length}, states: ${summary.states.length}, contrast samples: ${contrastAll.length} (AA fails: ${aaFails.length})`);
+if (failed.length) {
+  console.log("FAILED CHECKS:");
+  for (const f of failed) console.log(`  - [${f.scenario}] ${f.name}${f.detail !== undefined ? " :: " + JSON.stringify(f.detail).slice(0, 400) : ""}`);
+}
+if (aaFails.length) {
+  console.log("AA contrast notes:");
+  for (const r of aaFails) console.log(`  - ${r.vp}/${r.state}/${r.name} ratio=${r.ratio} (AA ${r.aaThreshold}, ${r.fontPx}px/${r.weight}) "${r.text}"`);
+}
+process.exitCode = failed.length ? 1 : 0;

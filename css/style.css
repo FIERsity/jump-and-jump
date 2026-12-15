@@ -1,0 +1,745 @@
+/* ==========================================================================
+   跳一跳 — v2 UI shell
+   A quiet poster around a sculpted 3D still life.
+   Paper, ink, hairline, a thread of brass. No logos, no instruction copy, no cards.
+   ========================================================================== */
+
+/* ---------- Tokens ---------- */
+:root {
+  --paper: #F2EDE3;
+  --paper-lift: #F7F3EB;
+  --paper-deep: #EAE3D6;
+  --ink: #1E1F22;
+  --ink-hover: #2B2C30;
+  --ink-press: #141518;
+  --muted: #5F5A53;
+  --hairline: rgba(30, 31, 34, .14);
+  --gold: #A47F45;
+  --gold-deep: #7E5E2E;
+  --coral: #C0695A;
+
+  --font-display: "Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", "SimSun", serif;
+  --font-ui: "Avenir Next", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-num: "Avenir Next", "Avenir", "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif;
+
+  --ease: cubic-bezier(.22, .7, .2, 1);
+  --ease-out: cubic-bezier(.16, .84, .3, 1);
+
+  --edge-x: clamp(20px, 4.6vw, 40px);
+  --edge-y: clamp(14px, 2.6vh, 28px);
+  --hud-right: clamp(8px, 2vw, 20px);
+  --hud-left: clamp(20px, 4.6vw, 36px);
+  --hud-top: clamp(14px, 2.4vh, 26px);
+}
+
+/* ---------- Reset / base ---------- */
+*,
+*::before,
+*::after { box-sizing: border-box; }
+
+[hidden] { display: none !important; }
+
+html {
+  height: 100%;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-ui);
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
+}
+
+h1, h2, p { margin: 0; }
+
+button {
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  -webkit-appearance: none;
+  appearance: none;
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+svg { display: block; }
+
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+
+/* ---------- Stage ---------- */
+#app {
+  position: relative;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  isolation: isolate;
+  /* Warm paper cyclorama fallback only; the WebGL canvas covers it when running. */
+  background:
+    radial-gradient(120% 92% at 50% 36%, #F8F4EC 0%, var(--paper) 50%, var(--paper-deep) 100%);
+}
+
+#game {
+  position: fixed;
+  inset: 0;
+  z-index: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  touch-action: none;
+}
+
+/* ---------- HUD: bare score + three quiet icons ---------- */
+.hud {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding:
+    calc(env(safe-area-inset-top, 0px) + var(--hud-top))
+    calc(env(safe-area-inset-right, 0px) + var(--hud-right))
+    0
+    calc(env(safe-area-inset-left, 0px) + var(--hud-left));
+  pointer-events: none;
+  transition: opacity .28s var(--ease), visibility 0s linear 0s;
+}
+
+#app[data-mode="menu"] .hud,
+#app[data-mode="gameover"] .hud {
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity .22s var(--ease), visibility 0s linear 0s;
+}
+
+#app[data-mode="paused"] .hud {
+  opacity: .25;
+  pointer-events: none;
+}
+
+/* Under the pause veil the score may ghost through, but the controls must not be tabbable. */
+#app[data-mode="paused"] .hud-actions {
+  visibility: hidden;
+  pointer-events: none;
+}
+
+.hud-score {
+  font-family: var(--font-num);
+  font-size: clamp(44px, 9.5vw, 58px);
+  font-weight: 400;
+  line-height: 1;
+  letter-spacing: -.02em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  font-synthesis: none;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.hud-actions {
+  display: flex;
+  align-items: center;
+  gap: 0;
+  pointer-events: auto;
+}
+
+#app[data-mode="paused"] .hud-actions { pointer-events: none; }
+
+.icon-btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  color: var(--ink);
+  opacity: .58;
+  background: transparent;
+  transition: opacity .2s var(--ease), background-color .2s var(--ease),
+    box-shadow .2s var(--ease), transform .16s var(--ease);
+}
+
+.icon-btn .icon {
+  width: 20px;
+  height: 20px;
+  flex: none;
+}
+
+.icon-btn:active {
+  opacity: 1;
+  background: rgba(30, 31, 34, .05);
+  transform: scale(.94);
+}
+
+.icon-btn:focus-visible {
+  opacity: 1;
+  background: rgba(30, 31, 34, .045);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+  outline-offset: 1px;
+}
+
+/* On/off icon swap is driven by data attributes set by the game. */
+.icon-sound-off,
+.icon-fs-exit { display: none; }
+
+[data-muted="true"] .icon-sound-on { display: none; }
+[data-muted="true"] .icon-sound-off { display: block; }
+
+[data-active="true"] .icon-fs-enter { display: none; }
+[data-active="true"] .icon-fs-exit { display: block; }
+
+/* ---------- Buttons ---------- */
+.btn {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 52px;
+  padding: 0 28px;
+  border-radius: 999px;
+  font-family: var(--font-ui);
+  font-size: 14.5px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: .22em;
+  color: var(--ink);
+  white-space: nowrap;
+  transition: transform .18s var(--ease), background-color .22s var(--ease),
+    color .22s var(--ease), opacity .22s var(--ease), box-shadow .28s var(--ease);
+}
+
+.btn--primary {
+  min-width: clamp(184px, 52vw, 216px);
+  padding: 0 30px;
+  background: var(--ink);
+  color: var(--paper-lift);
+  box-shadow:
+    0 16px 32px -20px rgba(30, 31, 34, .62),
+    inset 0 1px 0 rgba(255, 255, 255, .07);
+}
+
+.btn--primary:active {
+  background: var(--ink-press);
+  transform: translateY(1px) scale(.985);
+  box-shadow: 0 6px 14px -10px rgba(30, 31, 34, .55);
+}
+
+.btn--ghost {
+  min-height: 44px;
+  padding: 0 13px;
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: .16em;
+  color: var(--muted);
+  background: transparent;
+}
+
+.btn--ghost:active {
+  color: var(--ink);
+  background: rgba(30, 31, 34, .05);
+}
+
+.btn--start {
+  min-width: clamp(176px, 44vw, 200px);
+  height: 52px;
+  padding: 0 26px;
+  gap: 10px;
+  font-size: 15px;
+  letter-spacing: .32em;
+}
+
+.btn--start .btn-label { margin-right: -.32em; }
+
+.btn-arrow {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  transition: transform .26s var(--ease);
+}
+
+.btn--start:active .btn-arrow { transform: translateX(2px); }
+
+.btn--primary:focus-visible {
+  outline: 1.5px solid var(--gold-deep);
+  outline-offset: 4px;
+}
+
+/* ---------- Screens ---------- */
+.screen {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity .22s var(--ease), visibility 0s linear .22s;
+}
+
+.screen.is-open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity .34s var(--ease), visibility 0s linear 0s;
+}
+
+/* ==========================================================================
+   Start — the poster. Title at top, empty middle, one CTA at the bottom.
+   ========================================================================== */
+.screen--start {
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  text-align: center;
+  padding:
+    calc(env(safe-area-inset-top, 0px) + clamp(40px, 7.5vh, 76px))
+    calc(env(safe-area-inset-right, 0px) + 24px)
+    calc(env(safe-area-inset-bottom, 0px) + clamp(30px, 7.5vh, 68px))
+    calc(env(safe-area-inset-left, 0px) + 24px);
+  /* Soft top/bottom scrims only; the middle stays fully transparent for the 3D scene. */
+  background: linear-gradient(
+    180deg,
+    rgba(242, 237, 227, .97) 0%,
+    rgba(242, 237, 227, .9) 5%,
+    rgba(242, 237, 227, .5) 14%,
+    rgba(242, 237, 227, .16) 23%,
+    rgba(242, 237, 227, 0) 31%,
+    rgba(242, 237, 227, 0) 73%,
+    rgba(242, 237, 227, .16) 82%,
+    rgba(242, 237, 227, .5) 90%,
+    rgba(242, 237, 227, .9) 96%,
+    rgba(242, 237, 227, .97) 100%
+  );
+}
+
+.screen--start.is-open { pointer-events: none; }
+.screen--start .btn { pointer-events: auto; }
+
+.start-top {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.start-title {
+  font-family: var(--font-display);
+  font-size: clamp(72px, 20vw, 150px);
+  font-weight: 500;
+  line-height: 1.02;
+  letter-spacing: .14em;
+  margin-right: -.14em;
+  color: var(--ink);
+  white-space: nowrap;
+  font-synthesis: none;
+}
+
+.start-caption {
+  margin-top: clamp(12px, 2.1vh, 20px);
+  margin-right: -.46em;
+  font-family: var(--font-ui);
+  font-size: clamp(9.5px, 1vw, 11px);
+  font-weight: 500;
+  line-height: 1.4;
+  letter-spacing: .46em;
+  color: var(--muted);
+  text-transform: uppercase;
+  white-space: nowrap;
+  font-feature-settings: "tnum" 0;
+}
+
+.start-bottom {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: clamp(12px, 2.2vh, 18px);
+  width: 100%;
+  min-width: 0;
+}
+
+.start-best {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  color: var(--muted);
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  line-height: 1;
+}
+
+.start-best-label {
+  font-family: var(--font-ui);
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: .24em;
+  color: var(--muted);
+}
+
+.start-best strong {
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: .02em;
+  color: var(--ink);
+}
+
+.screen--start.is-open .start-top {
+  animation: rise .85s var(--ease-out) both;
+}
+
+.screen--start.is-open .start-bottom {
+  animation: rise .85s var(--ease-out) .14s both;
+}
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+/* ==========================================================================
+   Pause / Game over — soft warm paper veil over the frozen scene.
+   ========================================================================== */
+.screen--veil {
+  display: flex;
+  overflow-y: auto;
+  padding:
+    calc(env(safe-area-inset-top, 0px) + clamp(16px, 4vh, 36px))
+    calc(env(safe-area-inset-right, 0px) + 20px)
+    calc(env(safe-area-inset-bottom, 0px) + clamp(16px, 4vh, 36px))
+    calc(env(safe-area-inset-left, 0px) + 20px);
+  background: radial-gradient(
+    120% 100% at 50% 42%,
+    rgba(248, 244, 236, .86) 0%,
+    rgba(242, 237, 227, .82) 54%,
+    rgba(235, 228, 216, .88) 100%
+  );
+  -webkit-backdrop-filter: blur(38px) saturate(.82);
+  backdrop-filter: blur(38px) saturate(.82);
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .screen--veil {
+    background: linear-gradient(180deg, rgba(243, 238, 229, .95), rgba(236, 230, 219, .95));
+  }
+}
+
+.veil-inner {
+  width: 100%;
+  max-width: 560px;
+  margin: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  opacity: 0;
+  transform: translateY(10px);
+  transition: opacity .42s var(--ease) .05s, transform .55s var(--ease-out) .05s;
+}
+
+.screen--veil.is-open .veil-inner {
+  opacity: 1;
+  transform: none;
+}
+
+.actions {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+}
+
+.actions-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  flex-wrap: nowrap;
+}
+
+.ghost-dot {
+  width: 2px;
+  height: 2px;
+  margin: 0 2px;
+  border-radius: 50%;
+  background: var(--muted);
+  opacity: .55;
+  flex: none;
+}
+
+/* ---------- Pause ---------- */
+.pause-title {
+  font-family: var(--font-display);
+  font-size: clamp(26px, 6.6vw, 34px);
+  font-weight: 500;
+  line-height: 1.1;
+  letter-spacing: .5em;
+  padding-left: .5em;
+  color: var(--ink);
+  font-synthesis: none;
+}
+
+.pause-title::after {
+  content: "";
+  display: block;
+  width: 26px;
+  height: 1px;
+  margin: 18px auto 0;
+  background: var(--hairline);
+}
+
+.pause-score {
+  margin-top: clamp(14px, 2.6vh, 22px);
+  font-family: var(--font-num);
+  font-size: clamp(48px, 12vw, 66px);
+  font-weight: 400;
+  line-height: 1;
+  letter-spacing: -.02em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  font-synthesis: none;
+}
+
+.pause-inner .actions { margin-top: clamp(30px, 5.8vh, 48px); }
+
+/* ---------- Game over ---------- */
+.record-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 18px;
+  margin-bottom: clamp(4px, 1.4vh, 12px);
+}
+
+.record {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding-left: .34em;
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: .34em;
+  color: var(--gold-deep);
+}
+
+.record-star {
+  width: 10px;
+  height: 10px;
+  flex: none;
+  color: var(--gold);
+}
+
+.final-score {
+  font-family: var(--font-num);
+  display: flex;
+  justify-content: center;
+  font-size: clamp(88px, 25vw, 176px);
+  font-weight: 400;
+  line-height: .86;
+  letter-spacing: -.04em;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  font-synthesis: none;
+  white-space: nowrap;
+}
+
+.final-score > span {
+  display: inline-block;
+  line-height: .86;
+}
+
+.over-best {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: clamp(14px, 2.6vh, 24px);
+  font-family: var(--font-num);
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+  line-height: 1;
+}
+
+.over-best-label {
+  font-family: var(--font-ui);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: .26em;
+  color: var(--muted);
+}
+
+.over-best strong {
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: .02em;
+  color: var(--ink);
+}
+
+.over-inner .actions { margin-top: clamp(26px, 5vh, 44px); }
+
+/* ---------- Hover (pointer devices only) ---------- */
+@media (hover: hover) {
+  .btn--primary:hover {
+    background: var(--ink-hover);
+    transform: translateY(-1px);
+    box-shadow:
+      0 20px 36px -20px rgba(30, 31, 34, .66),
+      inset 0 1px 0 rgba(255, 255, 255, .08);
+  }
+
+  .btn--ghost:hover {
+    color: var(--ink);
+    background: rgba(30, 31, 34, .05);
+  }
+
+  .icon-btn:hover {
+    opacity: 1;
+    color: var(--ink);
+    background: rgba(30, 31, 34, .045);
+    box-shadow: inset 0 0 0 1px var(--hairline);
+  }
+}
+
+/* ---------- Landscape phones: title top-left, CTA bottom-right, scene centre ---------- */
+@media (orientation: landscape) and (max-height: 560px) {
+  :root {
+    --hud-top: 10px;
+    --hud-right: 8px;
+    --hud-left: 22px;
+  }
+
+  .hud-score { font-size: clamp(36px, 10vh, 46px); }
+
+  .screen--start {
+    display: block;
+    padding: 0;
+  }
+
+  .start-top {
+    position: absolute;
+    top: calc(env(safe-area-inset-top, 0px) + clamp(18px, 6vh, 30px));
+    left: calc(env(safe-area-inset-left, 0px) + clamp(24px, 5vw, 48px));
+    align-items: flex-start;
+    width: auto;
+    text-align: left;
+  }
+
+  .start-title {
+    font-size: clamp(52px, 15.5vh, 78px);
+    letter-spacing: .12em;
+    margin-right: -.12em;
+  }
+
+  .start-caption {
+    margin-top: 10px;
+    margin-right: -.4em;
+    font-size: 9.5px;
+    letter-spacing: .4em;
+  }
+
+  .start-bottom {
+    position: absolute;
+    right: calc(env(safe-area-inset-right, 0px) + clamp(24px, 5vw, 48px));
+    bottom: calc(env(safe-area-inset-bottom, 0px) + clamp(16px, 5vh, 28px));
+    align-items: flex-end;
+    width: auto;
+    gap: 10px;
+  }
+
+  .btn--start {
+    min-width: 164px;
+    height: 48px;
+    min-height: 48px;
+  }
+
+  .start-best { font-size: 11px; }
+
+  .screen--veil {
+    padding-top: calc(env(safe-area-inset-top, 0px) + 12px);
+    padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 12px);
+  }
+
+  .veil-inner { padding: 0 12px; }
+
+  .pause-title { font-size: clamp(22px, 7vh, 28px); }
+  .pause-title::after { margin-top: 12px; }
+  .pause-score { font-size: clamp(38px, 12vh, 52px); margin-top: 10px; }
+  .pause-inner .actions { margin-top: clamp(16px, 5vh, 26px); }
+
+  .record-row { min-height: 14px; margin-bottom: 4px; }
+  .final-score { font-size: clamp(64px, 20vh, 96px); }
+  .over-best { margin-top: clamp(8px, 2.6vh, 14px); }
+  .over-inner .actions { margin-top: clamp(14px, 4.5vh, 24px); }
+
+  .btn { min-height: 48px; }
+  .btn--ghost { min-height: 44px; }
+}
+
+/* ---------- Very narrow portrait: keep type from crowding ---------- */
+@media (max-width: 340px) and (orientation: portrait) {
+  .start-title { font-size: clamp(64px, 21vw, 76px); }
+  .start-caption { letter-spacing: .36em; margin-right: -.36em; }
+  .btn--ghost { padding: 0 10px; letter-spacing: .12em; }
+}
+
+/* ---------- Reduced motion ---------- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: .001ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .001ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+
+  .screen--start.is-open .start-top,
+  .screen--start.is-open .start-bottom {
+    animation: none !important;
+  }
+
+  .screen--veil .veil-inner {
+    opacity: 1 !important;
+    transform: none !important;
+    transition: none !important;
+  }
+
+  .btn--primary:hover,
+  .btn--start:active .btn-arrow,
+  .btn--primary:active,
+  .icon-btn:active {
+    transform: none !important;
+  }
+}

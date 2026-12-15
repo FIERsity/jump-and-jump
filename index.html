@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>跳一跳</title>
+  <meta name="description" content="跳一跳 — 一款安静的纸上跳跃游戏。极简界面，雕塑感 3D 场景。">
+  <meta name="theme-color" content="#F2EDE3">
+  <meta name="color-scheme" content="light">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="跳一跳">
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2064%2064'%3E%3Crect%20width='64'%20height='64'%20rx='16'%20fill='%23F2EDE3'/%3E%3Ccircle%20cx='32'%20cy='34'%20r='12'%20fill='%231E1F22'/%3E%3Ccircle%20cx='32'%20cy='22'%20r='3.4'%20fill='%23A47F45'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="app" data-mode="menu">
+    <canvas id="game" aria-label="跳一跳 游戏画面"></canvas>
+
+    <!-- HUD: bare score + three quiet icon controls -->
+    <header id="hud" class="hud" aria-label="游戏状态">
+      <p id="score" class="hud-score" aria-live="off">0</p>
+      <div class="hud-actions" role="group" aria-label="游戏控制">
+        <button id="btn-sound" class="icon-btn" type="button" aria-label="关闭声音" aria-pressed="false" data-muted="false">
+          <svg class="icon icon-sound-on" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M3.9 9.3h3.2L11.6 5.6v12.8L7.1 14.7H3.9z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+            <path d="M15 9.4a4 4 0 0 1 0 5.2M17.6 6.7a7.5 7.5 0 0 1 0 10.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+          <svg class="icon icon-sound-off" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M3.9 9.3h3.2L11.6 5.6v12.8L7.1 14.7H3.9z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+            <path d="M15.3 9.7l4.6 4.6M19.9 9.7l-4.6 4.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </button>
+        <button id="btn-fullscreen" class="icon-btn" type="button" aria-label="全屏" aria-pressed="false" data-active="false">
+          <svg class="icon icon-fs-enter" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M4.8 9.2V4.8h4.4M19.2 9.2V4.8h-4.4M4.8 14.8v4.4h4.4M19.2 14.8v4.4h-4.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <svg class="icon icon-fs-exit" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M9.2 4.8v4.4H4.8M14.8 4.8v4.4h4.4M9.2 19.2v-4.4H4.8M14.8 19.2v-4.4h4.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <button id="btn-pause" class="icon-btn" type="button" aria-label="暂停">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <rect x="8.2" y="6" width="2.3" height="12" rx="1.15" fill="currentColor"/>
+            <rect x="13.5" y="6" width="2.3" height="12" rx="1.15" fill="currentColor"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Start: poster. Title top, empty middle for the 3D still life, one quiet CTA bottom. -->
+    <section id="screen-start" class="screen screen--start is-open" aria-hidden="false" aria-labelledby="start-title">
+      <div class="start-top">
+        <h1 id="start-title" class="start-title">跳一跳</h1>
+        <p class="start-caption" aria-hidden="true">JUMP · JUMP</p>
+      </div>
+      <div class="start-bottom">
+        <button id="btn-start" class="btn btn--primary btn--start" type="button">
+          <span class="btn-label">开始</span>
+          <svg class="btn-arrow" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path d="M4.8 12h13.4M12.4 6.2 18.2 12l-5.8 5.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <p id="start-best" class="start-best" hidden>
+          <span class="start-best-label">最佳</span>
+          <strong id="start-best-value">0</strong>
+        </p>
+      </div>
+    </section>
+
+    <!-- Pause: soft paper veil, pure typography. -->
+    <section id="screen-pause" class="screen screen--pause screen--veil" aria-hidden="true" aria-labelledby="pause-title">
+      <div class="veil-inner pause-inner">
+        <h2 id="pause-title" class="pause-title">暂停</h2>
+        <p class="pause-score"><span id="pause-score">0</span></p>
+        <div class="actions">
+          <button id="btn-resume" class="btn btn--primary" type="button">继续</button>
+          <div class="actions-row">
+            <button id="btn-restart" class="btn btn--ghost" type="button">重新开始</button>
+            <span class="ghost-dot" aria-hidden="true"></span>
+            <button id="btn-home-pause" class="btn btn--ghost" type="button">返回首页</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Game over: huge numeral, tiny best, two actions. -->
+    <section id="screen-over" class="screen screen--over screen--veil" aria-hidden="true" aria-label="本局得分">
+      <div class="veil-inner over-inner">
+        <p class="record-row">
+          <span id="new-record" class="record" hidden>
+            <svg class="record-star" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M12 2.6c.9 5.4 3.1 7.6 8.4 8.4-5.3.9-7.5 3.1-8.4 8.4-.9-5.3-3.1-7.5-8.4-8.4 5.3-.8 7.5-3 8.4-8.4z" fill="currentColor"/>
+            </svg>
+            <span>新纪录</span>
+          </span>
+        </p>
+        <p class="final-score"><span id="final-score">0</span></p>
+        <p class="over-best">
+          <span class="over-best-label">最佳</span>
+          <strong id="final-best">0</strong>
+        </p>
+        <div class="actions">
+          <button id="btn-retry" class="btn btn--primary" type="button">再来一局</button>
+          <button id="btn-home" class="btn btn--ghost" type="button">返回首页</button>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script src="vendor/three.bundle.js" defer></script>
+  <script src="js/models.js" defer></script>
+  <script src="js/scene3d.js" defer></script>
+  <script src="js/audio.js" defer></script>
+  <script src="js/game.js" defer></script>
+</body>
+</html>

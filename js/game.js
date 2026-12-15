@@ -1,0 +1,1446 @@
+/*!
+ * 跳一跳 — v2
+ * Minimal game logic: charge → jump → land. The world is rendered by
+ * js/scene3d.js (WebGL still life) from the sculpted assets in js/models.js.
+ *
+ * Test hooks:
+ *   window.render_game_to_text() -> JSON string (CSS px, origin top-left)
+ *   window.advanceTime(ms)       -> deterministic 60 Hz stepping + render
+ */
+(() => {
+  'use strict';
+
+  /* ============================================================
+   *  Helpers
+   * ============================================================ */
+
+  const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
+  const lerp = (a, b, t) => a + (b - a) * t;
+  const rand = (a, b) => a + Math.random() * (b - a);
+  const r1 = (v) => Math.round(v * 10) / 10;
+  const r3 = (v) => Math.round(v * 1000) / 1000;
+  const $ = (id) => document.getElementById(id);
+
+  const reduceMotion = (() => {
+    try {
+      return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    } catch {
+      return false;
+    }
+  })();
+
+  /* ============================================================
+   *  Constants
+   * ============================================================ */
+
+  // Game world: the next block lies at ±(0.8, -0.6) * distance.
+  const MAX_HOLD_MS = 1050;
+  const JUMP_MIN = 38;
+  const JUMP_RANGE = 250;
+  const SHORT_TAP_MS = 110;
+  const SHORT_HOP_ARC = 32;
+  // Landing geometry: the piece keeps its true landing point. A block gives
+  // five zones along the jump line — short miss / near-on / centre / far-on /
+  // long miss — with the centre marked by a tight 完美 radius.
+  const LAND_TOL_BOX = 0.9;
+  const LAND_TOL_CYL = 0.88;
+  const PERFECT_RADIUS_FACTOR = 0.22;
+  const COMBO_CAP = 16;
+  // Difficulty rises with each successfully jumped block and caps at 24.
+  const DIFFICULTY_RAMP_JUMPS = 24;
+  // Centre-to-centre distance bands (game px). Disjoint bands make a single
+  // memorised hold time fail across jumps: near ≈ 0.23–0.31 s, mid ≈ 0.41–0.54 s,
+  // far ≈ 0.65–0.83 s of charge (before the off-centre start offset).
+  const BAND_RANGES = {
+    near: [90, 112],
+    mid: [136, 166],
+    far: [192, 235],
+  };
+  const MAX_CENTER_DISTANCE = 240;
+  const MIN_GAP = 12;
+
+  const JUMP_BASE_TIME = 0.42;
+  const JUMP_TIME_RANGE = 0.1;
+  const FALL_TIME = 0.64;
+  const OVER_INPUT_DELAY = 0.3;
+
+  const STORAGE = {
+    best: 'jumpjump.best.v1',
+    muted: 'jumpjump.muted.v1',
+  };
+
+  const SPECIALS = {
+    music: { name: '音乐盒', bonus: 10 },
+    sun: { name: '流光', bonus: 5 },
+  };
+
+  const REGULAR_THEMES = ['coral', 'mustard', 'sage', 'sky', 'lilac', 'teal', 'rose', 'cream'];
+
+  const SCENE_K = window.JumpSceneConstants || { BLOCK_TOP: 1.15, AIR_SCALE: 0.026 };
+  const BLOCK_TOP = SCENE_K.BLOCK_TOP;
+  const AIR_SCALE = SCENE_K.AIR_SCALE;
+
+  /* ============================================================
+   *  DOM
+   * ============================================================ */
+
+  const dom = {
+    app: $('app'),
+    canvas: $('game'),
+    hud: $('hud'),
+    score: $('score'),
+    btnSound: $('btn-sound'),
+    btnFullscreen: $('btn-fullscreen'),
+    btnPause: $('btn-pause'),
+    screenStart: $('screen-start'),
+    btnStart: $('btn-start'),
+    startBest: $('start-best'),
+    startBestValue: $('start-best-value'),
+    screenPause: $('screen-pause'),
+    btnResume: $('btn-resume'),
+    btnRestart: $('btn-restart'),
+    btnHomePause: $('btn-home-pause'),
+    pauseScore: $('pause-score'),
+    screenOver: $('screen-over'),
+    finalScore: $('final-score'),
+    finalBest: $('final-best'),
+    newRecord: $('new-record'),
+    btnRetry: $('btn-retry'),
+    btnHome: $('btn-home'),
+  };
+
+  /* ============================================================
+   *  State
+   * ============================================================ */
+
+  const state = {
+    mode: 'menu',
+    pausedFrom: null,
+    clock: 0,
+    manual: false,
+    score: 0,
+    best: readBest(),
+    bestAtRunStart: 0,
+    muted: readMuted(),
+    combo: 0,
+    perfectCount: 0,
+    maxCombo: 0,
+    jumpCount: 0,
+    newRecord: false,
+    overReadyAt: 0,
+    lastDir: 1,
+    recentThemes: [],
+    lastBands: [],
+    // Real-time guard so a double-click on Start/Retry cannot pass through to the canvas.
+    pointerGuardUntil: 0,
+  };
+
+  let platforms = [];
+  let currentIndex = 0;
+  let targetIndex = 1;
+  let player = { x: 0, y: 0 };
+  let landT = 9;
+
+  const charge = { active: false, startClock: 0, holdMs: 0, power: 0, source: null, pointerId: null };
+  let jump = null;
+  let fall = null;
+
+  let activePointerId = null;
+  let inputSource = null;
+  let spaceHeld = false;
+  let suppressSpaceUntilUp = false;
+
+  let audio = null;
+  let scene = null;
+  let sceneFailed = false;
+  let lastFrameTs = 0;
+
+  /* ============================================================
+   *  Storage
+   * ============================================================ */
+
+  function readStore(key, fallback) {
+    try {
+      const v = window.localStorage.getItem(key);
+      return v === null ? fallback : v;
+    } catch {
+      return fallback;
+    }
+  }
+
+  function writeStore(key, value) {
+    try {
+      window.localStorage.setItem(key, String(value));
+    } catch {
+      /* private mode / file:// can refuse storage */
+    }
+  }
+
+  function readBest() {
+    const n = parseInt(readStore(STORAGE.best, '0'), 10);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  function readMuted() {
+    return readStore(STORAGE.muted, '0') === '1';
+  }
+
+  /* ============================================================
+   *  Audio (safe wrappers)
+   * ============================================================ */
+
+  function setupAudio() {
+    if (audio) return;
+    try {
+      if (typeof window.JumpAudio === 'function') {
+        audio = new window.JumpAudio();
+        if (audio && typeof audio.setMuted === 'function') audio.setMuted(state.muted);
+      }
+    } catch {
+      audio = null;
+    }
+  }
+
+  function unlockAudio() {
+    setupAudio();
+    if (!audio) return;
+    try {
+      const maybePromise = audio.unlock && audio.unlock();
+      if (maybePromise && typeof maybePromise.catch === 'function') maybePromise.catch(() => {});
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function sfx(name, ...args) {
+    if (!audio) return;
+    try {
+      const fn = audio[name];
+      if (typeof fn === 'function') fn.apply(audio, args);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function syncSoundUi() {
+    if (!dom.btnSound) return;
+    dom.btnSound.dataset.muted = String(state.muted);
+    dom.btnSound.setAttribute('aria-pressed', String(state.muted));
+    dom.btnSound.setAttribute('aria-label', state.muted ? '开启声音' : '关闭声音');
+  }
+
+  function toggleMute() {
+    state.muted = !state.muted;
+    writeStore(STORAGE.muted, state.muted ? '1' : '0');
+    if (audio && typeof audio.setMuted === 'function') {
+      try {
+        audio.setMuted(state.muted);
+      } catch {
+        /* ignore */
+      }
+    }
+    syncSoundUi();
+    if (!state.muted) {
+      unlockAudio();
+      sfx('playUi', 'toggle');
+    }
+  }
+
+  /* ============================================================
+   *  UI state
+   * ============================================================ */
+
+  function setScreen(el, open) {
+    if (!el) return;
+    el.classList.toggle('is-open', open);
+    el.setAttribute('aria-hidden', open ? 'false' : 'true');
+    try {
+      el.inert = !open;
+    } catch {
+      /* older browsers */
+    }
+  }
+
+  function blurActive() {
+    try {
+      if (document.activeElement && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  function focusEl(el) {
+    if (!el) return;
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      try {
+        el.focus();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  function updateStartBest() {
+    if (!dom.startBest) return;
+    dom.startBest.hidden = state.best <= 0;
+    if (dom.startBestValue) dom.startBestValue.textContent = String(state.best);
+  }
+
+  function updateHud(pop = false) {
+    if (dom.score) {
+      const text = String(state.score);
+      if (dom.score.textContent !== text) {
+        dom.score.textContent = text;
+        if (pop && !reduceMotion) {
+          try {
+            dom.score.animate(
+              [
+                { transform: 'translateY(0)' },
+                { transform: 'translateY(-3px)' },
+                { transform: 'translateY(0)' },
+              ],
+              { duration: 300, easing: 'cubic-bezier(.2,.8,.2,1)' }
+            );
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    }
+    updateStartBest();
+  }
+
+  function setMode(mode) {
+    state.mode = mode;
+    if (dom.app) dom.app.dataset.mode = mode;
+    if (dom.hud) {
+      dom.hud.setAttribute('aria-hidden', mode === 'menu' || mode === 'gameover' ? 'true' : 'false');
+    }
+  }
+
+  /* ============================================================
+   *  Haptics
+   * ============================================================ */
+
+  function haptic(pattern) {
+    if (state.muted) return;
+    try {
+      if (typeof navigator.vibrate === 'function') navigator.vibrate(pattern);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /* ============================================================
+   *  Platform generation
+   * ============================================================ */
+
+  function pickTheme(cur) {
+    const exclude = new Set(state.recentThemes.slice(-3));
+    if (cur && cur.theme) exclude.add(cur.theme);
+    let pool = REGULAR_THEMES.filter((k) => !exclude.has(k));
+    if (!pool.length) pool = REGULAR_THEMES.filter((k) => k !== (cur && cur.theme));
+    return pool[Math.floor(Math.random() * pool.length)] || 'sage';
+  }
+
+  function pickBand(t) {
+    // Early: mostly near/mid; late: far leaps become the most common.
+    const weights = {
+      near: 0.30 - 0.12 * t,
+      mid: 0.44 - 0.08 * t,
+      far: 0.26 + 0.20 * t,
+    };
+    const last = state.lastBands;
+    const banned = last.length >= 2 && last[last.length - 1] === last[last.length - 2] ? last[last.length - 1] : null;
+    let keys = Object.keys(weights).filter((k) => k !== banned);
+    if (!keys.length) keys = Object.keys(weights);
+    let total = 0;
+    for (const k of keys) total += weights[k];
+    let roll = Math.random() * total;
+    for (const k of keys) {
+      roll -= weights[k];
+      if (roll <= 0) return k;
+    }
+    return keys[keys.length - 1];
+  }
+
+  function generateNext(cur, opts = {}) {
+    const initial = !!opts.initial;
+    // Difficulty is driven by successfully jumped blocks (not by score), and
+    // saturates after DIFFICULTY_RAMP_JUMPS so late runs stay hard but fair.
+    const t = clamp((state.jumpCount - 1) / DIFFICULTY_RAMP_JUMPS, 0, 1);
+
+    let special = null;
+    if (!initial) {
+      if (state.jumpCount === 2) special = 'music';
+      else if (state.jumpCount === 5) special = 'sun';
+      else if (state.jumpCount >= 6) {
+        const roll = Math.random();
+        if (roll < 0.075) special = 'music';
+        else if (roll < 0.15) special = 'sun';
+      }
+    }
+
+    const dir = initial ? 1 : Math.random() < 0.7 ? -state.lastDir : state.lastDir;
+
+    let r;
+    let shape;
+    let theme;
+    let band = 'initial';
+
+    if (initial) {
+      r = 47;
+      shape = 'box';
+      theme = 'sky';
+    } else if (special) {
+      // Specials stay comfortably sized; scripted ones demonstrate a mid and
+      // a far leap.
+      r = clamp(lerp(48, 42, t) + rand(-1.5, 2), 39, 51);
+      shape = Math.random() < 0.68 ? 'box' : 'cylinder';
+      band = special === 'music' ? 'mid' : 'far';
+      theme = special;
+    } else {
+      // As difficulty rises, both the normal range and the chance of a very
+      // small block grow. Small blocks are the main late-game precision test.
+      const smallChance = lerp(0.12, 0.48, t);
+      if (Math.random() < smallChance) {
+        r = clamp(lerp(35, 28, t) + rand(-1, 1), 28, 36);
+      } else {
+        r = clamp(lerp(49, 40, t) + rand(-3, 3), 37, 52);
+      }
+      shape = Math.random() < 0.34 ? 'cylinder' : 'box';
+      band = pickBand(t);
+      theme = pickTheme(cur);
+    }
+
+    let distance;
+    if (initial) {
+      distance = 133;
+    } else {
+      const [lo, hi] = BAND_RANGES[band];
+      const bandDistance = rand(lo, hi);
+      // Never let two blocks touch; for big blocks a "near" leap becomes a
+      // tight edge-gap hop instead.
+      const minDistance = cur.r + r + MIN_GAP;
+      distance = Math.min(MAX_CENTER_DISTANCE, Math.max(bandDistance, minDistance));
+    }
+
+    const next = {
+      x: cur.x + dir * 0.8 * distance,
+      y: cur.y - 0.6 * distance,
+      dir,
+      r,
+      shape,
+      theme,
+      special,
+      band,
+      distance,
+      gap: distance - cur.r - r,
+      difficulty: initial ? 0 : t,
+      small: !initial && !special && r <= 36,
+      bornAt: initial ? -10 : state.clock,
+    };
+
+    state.lastDir = dir;
+    state.recentThemes.push(theme);
+    if (state.recentThemes.length > 5) state.recentThemes.shift();
+    if (!initial) {
+      state.lastBands.push(band);
+      if (state.lastBands.length > 3) state.lastBands.shift();
+    }
+    return next;
+  }
+
+  function buildInitialScene() {
+    const start = {
+      x: 0,
+      y: 0,
+      r: 52,
+      shape: 'box',
+      theme: 'coral',
+      special: null,
+      gap: 0,
+      distance: 0,
+      dir: 0,
+      bornAt: -10,
+    };
+    state.lastDir = 1;
+    state.recentThemes = ['coral'];
+    state.lastBands = [];
+    const next = generateNext(start, { initial: true });
+    platforms = [start, next];
+    currentIndex = 0;
+    targetIndex = 1;
+    player.x = start.x;
+    player.y = start.y;
+  }
+
+  function computeHolds(start, target) {
+    // Every jump is aimed from the pawn's TRUE standing point — which may be
+    // off-centre on the block — toward the next block's centre.
+    const dx = target.x - start.x;
+    const dy = target.y - start.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const ux = dx / dist;
+    const uy = dy / dist;
+    const r = target.r;
+    let tol;
+    if (target.shape === 'cylinder') {
+      const metricPerPx = Math.hypot(ux / r, uy / (r * 0.5));
+      tol = LAND_TOL_CYL / metricPerPx;
+    } else {
+      const metricPerPx = Math.abs(ux) / r + Math.abs(uy) / (r * 0.5);
+      tol = LAND_TOL_BOX / metricPerPx;
+    }
+    const perfectTol = PERFECT_RADIUS_FACTOR * r;
+    const msPerPx = MAX_HOLD_MS / JUMP_RANGE;
+    const toMs = (d) => clamp((d - JUMP_MIN) * msPerPx, 0, MAX_HOLD_MS);
+    return {
+      min: toMs(dist - tol),
+      ideal: toMs(dist),
+      perfectMin: toMs(dist - perfectTol),
+      perfectMax: toMs(dist + perfectTol),
+      max: toMs(dist + tol),
+      distanceFromPlayer: dist,
+    };
+  }
+
+  /* ============================================================
+   *  Run lifecycle
+   * ============================================================ */
+
+  function resetRun({ snap = true } = {}) {
+    platforms = [];
+    currentIndex = 0;
+    targetIndex = 1;
+    jump = null;
+    fall = null;
+    landT = 9;
+    state.score = 0;
+    state.combo = 0;
+    state.perfectCount = 0;
+    state.maxCombo = 0;
+    state.jumpCount = 0;
+    state.newRecord = false;
+    state.overReadyAt = 0;
+    state.bestAtRunStart = state.best;
+    state.pausedFrom = null;
+    state.lastDir = 1;
+    state.recentThemes = [];
+    state.lastBands = [];
+    activePointerId = null;
+    inputSource = null;
+    spaceHeld = false;
+    suppressSpaceUntilUp = false;
+    charge.active = false;
+    charge.startClock = 0;
+    charge.holdMs = 0;
+    charge.power = 0;
+    charge.source = null;
+    charge.pointerId = null;
+    buildInitialScene();
+    if (scene && !sceneFailed) {
+      scene.clearTransient();
+      if (snap) scene.snap();
+    }
+    updateHud();
+  }
+
+  function startRun() {
+    const fromMenu = state.mode === 'menu';
+    unlockAudio();
+    resetRun({ snap: !fromMenu });
+    state.pointerGuardUntil = performance.now() + 300;
+    blurActive();
+    setScreen(dom.screenStart, false);
+    setScreen(dom.screenPause, false);
+    setScreen(dom.screenOver, false);
+    setMode('idle');
+    updateHud();
+    sfx('playUi', 'start');
+  }
+
+  function goHome() {
+    if (state.mode !== 'gameover' && state.mode !== 'paused') return;
+    unlockAudio();
+    resetRun({ snap: true });
+    setScreen(dom.screenPause, false);
+    setScreen(dom.screenOver, false);
+    setScreen(dom.screenStart, true);
+    setMode('menu');
+    updateHud();
+    sfx('playUi', 'click');
+    focusEl(dom.btnStart);
+  }
+
+  function pauseGame(auto = false) {
+    if (!['idle', 'charging', 'jumping'].includes(state.mode)) return;
+    const from = state.mode === 'jumping' ? 'jumping' : 'idle';
+    if (state.mode === 'charging' || charge.active) cancelCharge();
+    state.pausedFrom = from;
+    if (dom.pauseScore) dom.pauseScore.textContent = String(state.score);
+    setScreen(dom.screenPause, true);
+    setMode('paused');
+    if (!auto) sfx('playUi', 'click');
+    if (!auto) focusEl(dom.btnResume);
+  }
+
+  function resumeGame() {
+    if (state.mode !== 'paused') return;
+    const from = state.pausedFrom === 'jumping' && jump ? 'jumping' : 'idle';
+    state.pausedFrom = null;
+    setScreen(dom.screenPause, false);
+    blurActive();
+    sfx('playUi', 'click');
+    setMode(from);
+  }
+
+  function togglePause() {
+    if (state.mode === 'paused') {
+      resumeGame();
+    } else if (['idle', 'charging', 'jumping'].includes(state.mode)) {
+      unlockAudio();
+      pauseGame(false);
+    }
+  }
+
+  function finishRun() {
+    if (state.mode !== 'falling') return;
+    state.newRecord = state.score > state.bestAtRunStart && state.score > 0;
+    if (dom.finalScore) dom.finalScore.textContent = String(state.score);
+    if (dom.finalBest) dom.finalBest.textContent = String(state.best);
+    if (dom.newRecord) dom.newRecord.hidden = !state.newRecord;
+    state.overReadyAt = state.clock + OVER_INPUT_DELAY;
+    setMode('gameover');
+    setScreen(dom.screenOver, true);
+    focusEl(dom.btnRetry);
+    if (state.newRecord) sfx('playRecord');
+  }
+
+  /* ============================================================
+   *  Input
+   * ============================================================ */
+
+  function beginCharge(source, pointerId) {
+    if (state.mode !== 'idle') return;
+    unlockAudio();
+    charge.active = true;
+    charge.startClock = state.clock;
+    charge.holdMs = 0;
+    charge.power = 0;
+    charge.source = source;
+    charge.pointerId = pointerId ?? null;
+    inputSource = source;
+    activePointerId = pointerId ?? null;
+    sfx('startCharge');
+    setMode('charging');
+  }
+
+  function updateChargeState() {
+    charge.holdMs = Math.max(0, (state.clock - charge.startClock) * 1000);
+    charge.power = clamp(charge.holdMs / MAX_HOLD_MS, 0, 1);
+    sfx('updateCharge', charge.power);
+  }
+
+  function releaseCharge() {
+    if (state.mode !== 'charging') {
+      activePointerId = null;
+      inputSource = null;
+      return;
+    }
+    const holdMs = Math.max(0, (state.clock - charge.startClock) * 1000);
+    const power = clamp(holdMs / MAX_HOLD_MS, 0, 1);
+    charge.holdMs = holdMs;
+    charge.power = power;
+    charge.active = false;
+    charge.source = null;
+    charge.pointerId = null;
+    activePointerId = null;
+    inputSource = null;
+    spaceHeld = false;
+    sfx('stopCharge');
+    startJump({ power, holdMs, shortHop: holdMs < SHORT_TAP_MS });
+  }
+
+  function cancelCharge() {
+    if (charge.active || state.mode === 'charging') {
+      sfx('stopCharge');
+    }
+    charge.active = false;
+    charge.holdMs = 0;
+    charge.power = 0;
+    charge.source = null;
+    charge.pointerId = null;
+    activePointerId = null;
+    inputSource = null;
+    spaceHeld = false;
+    if (state.mode === 'charging') setMode('idle');
+  }
+
+  /* ============================================================
+   *  Jump / landing
+   * ============================================================ */
+
+  function startJump({ power, holdMs, shortHop }) {
+    const cur = platforms[currentIndex];
+    const target = platforms[targetIndex];
+    if (!cur || !target) {
+      setMode('idle');
+      return;
+    }
+
+    if (shortHop) {
+      jump = {
+        shortHop: true,
+        startX: player.x,
+        startY: player.y,
+        endX: player.x,
+        endY: player.y,
+        dir: target.dir,
+        power,
+        holdMs,
+        t: 0,
+        duration: 0.3,
+        arc: SHORT_HOP_ARC,
+        targetIndex,
+        target,
+      };
+      setMode('jumping');
+      sfx('playJump', power);
+      return;
+    }
+
+    // Aim at the next block's centre from where the pawn actually stands.
+    const aimX = target.x - player.x;
+    const aimY = target.y - player.y;
+    const aimDist = Math.hypot(aimX, aimY) || 1;
+    const dirX = aimX / aimDist;
+    const dirY = aimY / aimDist;
+    const jumpDist = JUMP_MIN + power * JUMP_RANGE;
+    const endX = player.x + dirX * jumpDist;
+    const endY = player.y + dirY * jumpDist;
+    const arc = 52 + 66 * power;
+    const duration = JUMP_BASE_TIME + JUMP_TIME_RANGE * power;
+
+    jump = {
+      shortHop: false,
+      startX: player.x,
+      startY: player.y,
+      endX,
+      endY,
+      dir: target.dir,
+      power,
+      holdMs,
+      t: 0,
+      duration,
+      arc,
+      targetIndex,
+      target,
+    };
+    setMode('jumping');
+    sfx('playJump', power);
+  }
+
+  function startFall(j) {
+    state.combo = 0;
+    fall = {
+      x: j.endX,
+      y: j.endY,
+      t: 0,
+      dir: j.dir,
+      drift: 12 + rand(0, 8),
+      gravity: 1650,
+      rotSpeed: 2.2 + rand(0, 0.5),
+    };
+    jump = null;
+    setMode('falling');
+    if (scene && !sceneFailed) scene.triggerFail({ x: j.endX, y: j.endY });
+    sfx('playFail');
+    haptic(16);
+  }
+
+  function resolveJump() {
+    const j = jump;
+    if (!j) return;
+    jump = null;
+    const cur = platforms[currentIndex];
+    const target = j.target;
+
+    if (j.shortHop && cur) {
+      // A tap is a safe in-place hop: stay exactly where the pawn already is.
+      player.x = j.startX;
+      player.y = j.startY;
+      landT = 0;
+      setMode('idle');
+      if (scene && !sceneFailed) scene.triggerHop({ x: player.x, y: player.y, r: cur.r });
+      sfx('playLand', { power: j.power, perfect: false });
+      return;
+    }
+
+    const dx = j.endX - target.x;
+    const dy = j.endY - target.y;
+    const dist = Math.hypot(dx, dy);
+
+    let onTarget;
+    if (target.shape === 'cylinder') {
+      const metric = Math.sqrt((dx / target.r) ** 2 + (dy / (target.r * 0.5)) ** 2);
+      onTarget = metric <= LAND_TOL_CYL;
+    } else {
+      const metric = Math.abs(dx) / target.r + Math.abs(dy) / (target.r * 0.5);
+      onTarget = metric <= LAND_TOL_BOX;
+    }
+
+    if (!onTarget) {
+      startFall(j);
+      return;
+    }
+
+    const perfect = dist <= PERFECT_RADIUS_FACTOR * target.r;
+    // Preserve the true landing point — never magnetise to the block centre.
+    // Near-on and far-on landings stay visibly off-centre, and the next jump
+    // starts from here, so the pawn's position becomes part of the challenge.
+    player.x = j.endX;
+    player.y = j.endY;
+    landT = 0;
+
+    // Advance the world.
+    currentIndex = targetIndex;
+    while (currentIndex > 4) {
+      platforms.shift();
+      currentIndex -= 1;
+    }
+    state.jumpCount += 1;
+
+    // Score: perfect replaces the base +1; specials add on top.
+    let tag = null;
+    let total = 0;
+    if (perfect) {
+      state.combo = Math.min(COMBO_CAP, state.combo + 1);
+      state.perfectCount += 1;
+      state.maxCombo = Math.max(state.maxCombo, state.combo);
+      total += 2 * state.combo;
+      tag = state.combo > 1 ? `完美 ×${state.combo}` : '完美';
+    } else {
+      state.combo = 0;
+      total += 1;
+    }
+
+    if (target.special) {
+      const info = SPECIALS[target.special];
+      total += info.bonus;
+      tag = tag ? `${tag} · ${info.name}` : info.name;
+    }
+
+    state.score += total;
+    if (state.score > state.best) {
+      state.best = state.score;
+      writeStore(STORAGE.best, state.best);
+    }
+
+    // New target for the next jump.
+    const newNext = generateNext(platforms[currentIndex]);
+    platforms.push(newNext);
+    targetIndex = platforms.length - 1;
+
+    updateHud(true);
+    setMode('idle');
+
+    // Effects + sound.
+    if (scene && !sceneFailed) {
+      scene.triggerLanding({
+        x: player.x,
+        y: player.y,
+        r: target.r,
+        perfect,
+        special: target.special,
+        gain: total,
+        tag,
+      });
+    }
+    sfx('playLand', { power: j.power, perfect });
+    if (perfect) sfx('playPerfect', state.combo);
+    if (target.special) sfx('playSpecial', target.special);
+    haptic(perfect ? [7, 22, 9] : 7);
+  }
+
+  /* ============================================================
+   *  Update / frame
+   * ============================================================ */
+
+  function update(dt) {
+    if (!(dt > 0)) return;
+    if (state.mode === 'paused') return;
+
+    state.clock += dt;
+    landT = Math.min(1, landT + dt);
+
+    if (state.mode === 'charging') {
+      updateChargeState();
+    } else if (state.mode === 'jumping' && jump) {
+      jump.t += dt;
+      if (jump.t >= jump.duration) resolveJump();
+    } else if (state.mode === 'falling' && fall) {
+      fall.t += dt;
+      if (fall.t >= FALL_TIME) finishRun();
+    }
+
+    if (scene && !sceneFailed) scene.update(getSceneFrame(), dt);
+  }
+
+  function getPlayerPose() {
+    const mode = state.mode === 'paused' ? state.pausedFrom || 'idle' : state.mode;
+    let x = player.x;
+    let y = player.y;
+    let air = 0;
+    let tilt = 0;
+    let rot = 0;
+    let sx = 1;
+    let sy = 1;
+
+    if (fall && (mode === 'falling' || mode === 'gameover')) {
+      const t = fall.t;
+      x = fall.x + fall.dir * fall.drift * t;
+      y = fall.y;
+      air = -0.5 * fall.gravity * t * t;
+      rot = fall.dir * fall.rotSpeed * t;
+    } else if (mode === 'jumping' && jump) {
+      const p = clamp(jump.t / jump.duration, 0, 1);
+      x = lerp(jump.startX, jump.endX, p);
+      y = lerp(jump.startY, jump.endY, p);
+      air = jump.arc * 4 * p * (1 - p);
+      tilt = jump.shortHop ? 0 : jump.dir * 0.13 * Math.sin(Math.PI * Math.min(1, p * 1.1));
+      if (!jump.shortHop) {
+        if (p < 0.16) {
+          const kk = p / 0.16;
+          sx = lerp(0.92, 1, kk);
+          sy = lerp(1.1, 1, kk);
+        }
+      } else if (p < 0.2) {
+        const kk = p / 0.2;
+        sx = lerp(0.95, 1, kk);
+        sy = lerp(1.07, 1, kk);
+      }
+    } else if (mode === 'charging') {
+      const p = charge.power;
+      sx = 1 + 0.24 * p;
+      sy = 1 - 0.34 * p;
+      x += Math.sin(state.clock * 58) * 0.6 * p;
+    } else {
+      // idle / menu
+      if (landT < 0.36 && landT >= 0) {
+        const kk = landT;
+        sy = 1 - 0.23 * Math.exp(-kk * 10) * Math.cos(kk * 26);
+        sx = 1 + (1 - sy) * 0.82;
+      } else {
+        sy = 1 + 0.007 * Math.sin(state.clock * 1.7);
+      }
+    }
+
+    return { x, y, air, tilt, rot, sx, sy };
+  }
+
+  function getSceneFrame() {
+    const effMode = state.mode === 'paused' ? state.pausedFrom || 'idle' : state.mode;
+    return {
+      clock: state.clock,
+      mode: effMode,
+      platforms,
+      currentIndex,
+      targetIndex,
+      player: getPlayerPose(),
+      chargePower: charge.power,
+    };
+  }
+
+  function render() {
+    if (!scene || sceneFailed) return;
+    scene.render(getSceneFrame());
+  }
+
+  function advanceTime(ms) {
+    state.manual = true;
+    let remaining = clamp(Number(ms) || 0, 0, 30000);
+    const step = 1000 / 60;
+    while (remaining > 1e-6) {
+      const take = Math.min(step, remaining);
+      update(take / 1000);
+      remaining -= take;
+    }
+    render();
+  }
+
+  /* ============================================================
+   *  Input events
+   * ============================================================ */
+
+  function isUiTarget(target) {
+    if (!target || typeof target.closest !== 'function') return false;
+    return !!target.closest('button, a, input, textarea, select, [role="button"], .screen');
+  }
+
+  function isControlTarget(target) {
+    if (!target || typeof target.closest !== 'function') return false;
+    return !!target.closest('button, a, input, textarea, select, [role="button"]');
+  }
+
+  function onPointerDown(e) {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (isUiTarget(e.target)) return;
+    if (performance.now() < state.pointerGuardUntil) return;
+    if (state.mode !== 'idle' || inputSource !== null) return;
+    unlockAudio();
+    if (e.cancelable) e.preventDefault();
+    activePointerId = e.pointerId;
+    inputSource = 'pointer';
+    beginCharge('pointer', e.pointerId);
+  }
+
+  function onPointerUp(e) {
+    if (inputSource !== 'pointer' || e.pointerId !== activePointerId) return;
+    if (state.mode === 'charging') {
+      if (e.cancelable) e.preventDefault();
+      releaseCharge();
+    } else {
+      activePointerId = null;
+      inputSource = null;
+      charge.active = false;
+    }
+  }
+
+  function onPointerCancel(e) {
+    if (inputSource !== 'pointer' || e.pointerId !== activePointerId) return;
+    if (state.mode === 'charging') cancelCharge();
+    activePointerId = null;
+    inputSource = null;
+  }
+
+  function onKeyDown(e) {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const key = e.key;
+    const isSpace = key === ' ' || key === 'Spacebar' || e.code === 'Space';
+    const control = isControlTarget(e.target);
+
+    if (isSpace) {
+      if (e.repeat) {
+        if (!control) e.preventDefault();
+        return;
+      }
+      if (control) return; // let the button activate natively
+      if (suppressSpaceUntilUp) {
+        e.preventDefault();
+        return;
+      }
+      if (state.mode === 'menu') {
+        e.preventDefault();
+        startRun();
+        suppressSpaceUntilUp = true;
+        return;
+      }
+      if (state.mode === 'gameover') {
+        e.preventDefault();
+        if (state.clock >= state.overReadyAt) startRun();
+        suppressSpaceUntilUp = true;
+        return;
+      }
+      if (state.mode === 'idle' && inputSource === null) {
+        e.preventDefault();
+        unlockAudio();
+        spaceHeld = true;
+        beginCharge('keyboard', null);
+        return;
+      }
+      e.preventDefault();
+      return;
+    }
+
+    if (key === 'Enter') {
+      if (e.repeat || control) return;
+      if (state.mode === 'menu') {
+        e.preventDefault();
+        startRun();
+      } else if (state.mode === 'gameover') {
+        e.preventDefault();
+        if (state.clock >= state.overReadyAt) startRun();
+      } else if (state.mode === 'paused') {
+        e.preventDefault();
+        resumeGame();
+      }
+      return;
+    }
+
+    if (key === 'r' || key === 'R') {
+      if (e.repeat) return;
+      if (state.mode === 'gameover') {
+        if (state.clock >= state.overReadyAt) {
+          e.preventDefault();
+          startRun();
+        }
+      } else if (state.mode === 'paused') {
+        e.preventDefault();
+        startRun();
+      }
+      return;
+    }
+
+    if (key === 'p' || key === 'P') {
+      if (e.repeat) return;
+      togglePause();
+      return;
+    }
+
+    if (key === 'm' || key === 'M') {
+      if (e.repeat) return;
+      unlockAudio();
+      toggleMute();
+      return;
+    }
+
+    if (key === 'f' || key === 'F') {
+      if (e.repeat) return;
+      e.preventDefault();
+      toggleFullscreen();
+      return;
+    }
+
+    if (key === 'Escape') {
+      if (state.mode === 'paused') {
+        e.preventDefault();
+        resumeGame();
+      }
+      return;
+    }
+  }
+
+  function onKeyUp(e) {
+    const isSpace = e.key === ' ' || e.key === 'Spacebar' || e.code === 'Space';
+    if (!isSpace) return;
+    if (suppressSpaceUntilUp) {
+      suppressSpaceUntilUp = false;
+      spaceHeld = false;
+      return;
+    }
+    if (inputSource === 'keyboard' && state.mode === 'charging') {
+      if (e.cancelable) e.preventDefault();
+      releaseCharge();
+    }
+    spaceHeld = false;
+  }
+
+  function onWindowBlur() {
+    const wasKeyboard = charge.source === 'keyboard' || inputSource === 'keyboard';
+    if (state.mode === 'charging' || charge.active) {
+      cancelCharge();
+      if (wasKeyboard) suppressSpaceUntilUp = true;
+    }
+    spaceHeld = false;
+  }
+
+  function onVisibilityChange() {
+    if (!document.hidden) {
+      if (state.mode !== 'charging') {
+        suppressSpaceUntilUp = false;
+        spaceHeld = false;
+      }
+      return;
+    }
+    const wasKeyboard = inputSource === 'keyboard';
+    if (['idle', 'charging', 'jumping'].includes(state.mode)) {
+      pauseGame(true);
+    }
+    spaceHeld = false;
+    if (wasKeyboard) suppressSpaceUntilUp = true;
+  }
+
+  /* ============================================================
+   *  Fullscreen
+   * ============================================================ */
+
+  function supportsFullscreen() {
+    const el = document.documentElement;
+    return !!(el.requestFullscreen || el.webkitRequestFullscreen);
+  }
+
+  function syncFullscreenUi() {
+    if (!dom.btnFullscreen) return;
+    if (!supportsFullscreen()) {
+      dom.btnFullscreen.hidden = true;
+      return;
+    }
+    const active = !!(document.fullscreenElement || document.webkitFullscreenElement);
+    dom.btnFullscreen.dataset.active = String(active);
+    dom.btnFullscreen.setAttribute('aria-pressed', String(active));
+    dom.btnFullscreen.setAttribute('aria-label', active ? '退出全屏' : '全屏');
+  }
+
+  async function toggleFullscreen() {
+    try {
+      const el = document.documentElement;
+      if (document.fullscreenElement || document.webkitFullscreenElement) {
+        if (document.exitFullscreen) await document.exitFullscreen();
+        else if (document.webkitExitFullscreen) document.webkitExitFullscreen();
+      } else if (el.requestFullscreen) {
+        await el.requestFullscreen();
+      } else if (el.webkitRequestFullscreen) {
+        el.webkitRequestFullscreen();
+      }
+    } catch {
+      /* denied or unsupported — stay silent */
+    }
+    syncFullscreenUi();
+  }
+
+  function onFullscreenChange() {
+    syncFullscreenUi();
+    resize();
+  }
+
+  /* ============================================================
+   *  Resize / events
+   * ============================================================ */
+
+  function resize() {
+    if (scene && !sceneFailed) {
+      scene.resize(
+        window.innerWidth || document.documentElement.clientWidth || 390,
+        window.innerHeight || document.documentElement.clientHeight || 844,
+        window.devicePixelRatio || 1
+      );
+    }
+  }
+
+  function wireButton(el, fn) {
+    if (!el) return;
+    el.addEventListener('click', (e) => {
+      try {
+        el.blur();
+      } catch {
+        /* ignore */
+      }
+      fn(e);
+    });
+  }
+
+  function bindEvents() {
+    window.addEventListener('pointerdown', onPointerDown, { passive: false });
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
+    window.addEventListener('resize', resize);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    document.addEventListener('fullscreenchange', onFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', onFullscreenChange);
+    document.addEventListener('contextmenu', (e) => {
+      if (e.target === dom.canvas) e.preventDefault();
+    });
+
+    wireButton(dom.btnStart, () => startRun());
+    wireButton(dom.btnRetry, () => {
+      if (state.mode === 'gameover' && state.clock < state.overReadyAt) return;
+      startRun();
+    });
+    wireButton(dom.btnResume, () => resumeGame());
+    wireButton(dom.btnRestart, () => startRun());
+    wireButton(dom.btnHome, () => goHome());
+    wireButton(dom.btnHomePause, () => goHome());
+    wireButton(dom.btnSound, () => {
+      unlockAudio();
+      toggleMute();
+    });
+    wireButton(dom.btnPause, () => {
+      unlockAudio();
+      togglePause();
+    });
+    wireButton(dom.btnFullscreen, () => {
+      unlockAudio();
+      sfx('playUi', 'click');
+      toggleFullscreen();
+    });
+  }
+
+  /* ============================================================
+   *  Test hooks
+   * ============================================================ */
+
+  function screenOf(gx, gy, y) {
+    if (scene && !sceneFailed) return scene.project(gx, gy, y);
+    return { x: 0, y: 0 };
+  }
+
+  function renderGameToText() {
+    const cur = platforms[currentIndex];
+    const target = platforms[targetIndex];
+    const pose = getPlayerPose();
+    const cur3 = cur ? screenOf(cur.x, cur.y, BLOCK_TOP) : null;
+    const tgt3 = target ? screenOf(target.x, target.y, BLOCK_TOP) : null;
+    const foot = screenOf(pose.x, pose.y, BLOCK_TOP + pose.air * AIR_SCALE);
+    const holds = target ? computeHolds(player, target) : null;
+
+    const payload = {
+      coordinateSystem: 'CSS pixels; origin top-left; +x right; +y down',
+      mode: state.mode,
+      score: state.score,
+      best: state.best,
+      combo: state.combo,
+      perfectCount: state.perfectCount,
+      maxCombo: state.maxCombo,
+      muted: state.muted,
+      newRecord: state.newRecord,
+      renderer: 'webgl',
+      player: {
+        x: r1(foot.x),
+        y: r1(foot.y),
+        air: r1(pose.air),
+      },
+      current: cur
+        ? {
+            x: r1(cur3.x),
+            y: r1(cur3.y),
+            r: r1(cur.r),
+            shape: cur.shape,
+            theme: cur.theme,
+            special: cur.special,
+          }
+        : null,
+      target: target
+        ? {
+            x: r1(tgt3.x),
+            y: r1(tgt3.y),
+            r: r1(target.r),
+            shape: target.shape,
+            theme: target.theme,
+            special: target.special,
+            band: target.band || null,
+            small: !!target.small,
+            difficulty: r3(target.difficulty || 0),
+            distance: r1(target.distance),
+            distanceFromPlayer: holds ? r1(holds.distanceFromPlayer) : null,
+            gap: r1(target.gap || 0),
+            holdMs: holds
+              ? {
+                  min: r1(holds.min),
+                  ideal: r1(holds.ideal),
+                  perfectMin: r1(holds.perfectMin),
+                  perfectMax: r1(holds.perfectMax),
+                  max: r1(holds.max),
+                }
+              : null,
+          }
+        : null,
+      charge: {
+        active: state.mode === 'charging',
+        power: r3(charge.power),
+        holdMs: r1(charge.holdMs),
+      },
+      overlays: {
+        start: !!(dom.screenStart && dom.screenStart.classList.contains('is-open')),
+        pause: !!(dom.screenPause && dom.screenPause.classList.contains('is-open')),
+        over: !!(dom.screenOver && dom.screenOver.classList.contains('is-open')),
+      },
+      fullscreen: !!(document.fullscreenElement || document.webkitFullscreenElement),
+      rules: {
+        shortTapMs: SHORT_TAP_MS,
+        perfectReplacesBase: true,
+        comboCap: COMBO_CAP,
+        comboBonusPerStep: 2,
+        musicBonus: SPECIALS.music.bonus,
+        sunBonus: SPECIALS.sun.bonus,
+        maxHoldMs: MAX_HOLD_MS,
+        jumpMin: JUMP_MIN,
+        jumpRange: JUMP_RANGE,
+        landTolBox: LAND_TOL_BOX,
+        landTolCylinder: LAND_TOL_CYL,
+        perfectRadiusFactor: PERFECT_RADIUS_FACTOR,
+        difficultyRampJumps: DIFFICULTY_RAMP_JUMPS,
+        bands: BAND_RANGES,
+        maxCenterDistance: MAX_CENTER_DISTANCE,
+        minGap: MIN_GAP,
+        landingPreserved: true,
+      },
+    };
+    return JSON.stringify(payload);
+  }
+
+  /* ============================================================
+   *  Boot
+   * ============================================================ */
+
+  function showFallback() {
+    sceneFailed = true;
+    const box = document.createElement('div');
+    box.setAttribute('role', 'alert');
+    box.textContent = '请开启 WebGL 后重新打开页面';
+    Object.assign(box.style, {
+      position: 'fixed',
+      inset: '0',
+      zIndex: '99',
+      display: 'grid',
+      placeItems: 'center',
+      background: '#F2EDE3',
+      color: '#1E1F22',
+      fontFamily: '"Songti SC", "STSong", serif',
+      fontSize: '20px',
+      letterSpacing: '.12em',
+    });
+    (dom.app || document.body).appendChild(box);
+    if (dom.screenStart) setScreen(dom.screenStart, false);
+    if (dom.hud) dom.hud.style.display = 'none';
+  }
+
+  function frame(now) {
+    window.requestAnimationFrame(frame);
+    if (state.manual) {
+      lastFrameTs = now;
+      return;
+    }
+    if (!lastFrameTs) lastFrameTs = now;
+    let dt = (now - lastFrameTs) / 1000;
+    lastFrameTs = now;
+    if (!Number.isFinite(dt) || dt < 0) dt = 0;
+    dt = Math.min(dt, 0.05);
+    if (dt > 0) update(dt);
+    render();
+  }
+
+  function init() {
+    setupAudio();
+    syncSoundUi();
+    syncFullscreenUi();
+    buildInitialScene();
+    scene = new window.JumpScene(dom.canvas);
+    if (scene.failed) {
+      showFallback();
+      return;
+    }
+    resize();
+    resetRun({ snap: true });
+    setMode('menu');
+    setScreen(dom.screenStart, true);
+    setScreen(dom.screenPause, false);
+    setScreen(dom.screenOver, false);
+    updateHud();
+    bindEvents();
+
+    window.advanceTime = advanceTime;
+    window.render_game_to_text = renderGameToText;
+    window.__jumpScene = scene;
+
+    // Paint the menu still life immediately, before the first rAF tick.
+    update(0.0001);
+    render();
+
+    lastFrameTs = performance.now();
+    window.requestAnimationFrame(frame);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init, { once: true });
+  } else {
+    init();
+  }
+})();
