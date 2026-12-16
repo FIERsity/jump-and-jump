@@ -621,6 +621,21 @@
           )
         );
       }
+      // v7: when the optional assist is drawing the predicted parabola, keep
+      // the entire predicted path and its landing reticle inside the frame so
+      // even a big overcharge cannot push the reticle/arc off-screen. This
+      // only affects framing while charging with the option ON; the idle /
+      // regular-play framing and fall/gameover framing are unchanged.
+      if (!menu && frame.assist && Array.isArray(frame.assist.points) && frame.assist.points.length) {
+        for (const ap of frame.assist.points) {
+          const c = mapGame(ap.x, ap.y);
+          pts.push(new T.Vector3(c.x, ap.footY + 0.12, c.z));
+        }
+        if (frame.assist.end) {
+          const ec = mapGame(frame.assist.end.x, frame.assist.end.y);
+          pts.push(new T.Vector3(ec.x, frame.assist.end.footY + 0.12, ec.z));
+        }
+      }
       return pts;
     }
 
@@ -654,11 +669,30 @@
       const falling = frame.mode === 'falling' || frame.mode === 'gameover';
       const aspect = this.W / this.H;
       const tan = Math.tan((FOV * Math.PI) / 360);
-      const padW = menu ? 1.34 : falling ? 1.42 : 1.2;
-      const padH = menu ? 1.52 : falling ? 1.36 : 1.22;
+      // v7 distance legibility: on-screen gaps used to grow only ~1.3–1.5×
+      // from near to far while the required hold grew ~2.8×, because the fit
+      // always used generous padding and a constant back-off. During play
+      // (never falling/gameover!) use tighter framing for longer gaps, so
+      // far targets sit visibly farther apart relative to near ones. The
+      // falling/gameover and poster framings keep their existing margins.
+      let farness = 0;
+      if (!menu && !falling && frame.platforms) {
+        const curB = frame.platforms[frame.currentIndex];
+        const tgtB = frame.platforms[frame.targetIndex];
+        if (curB && tgtB) {
+          const gapPx = Math.hypot(tgtB.x - curB.x, tgtB.y - curB.y);
+          // Full tightening for every far-band target (192–235 world px);
+          // continuous easing for mid/initial; near keeps the original look.
+          if (tgtB.band === 'far') farness = 1;
+          else if (tgtB.band === 'near') farness = 0;
+          else farness = clamp((gapPx - 128) / 80, 0, 0.5);
+        }
+      }
+      const padW = menu ? 1.34 : falling ? 1.42 : 1.2 - 0.15 * farness;
+      const padH = menu ? 1.52 : falling ? 1.36 : 1.22 - 0.19 * farness;
       const distW = (halfW * padW) / (tan * aspect);
       const distH = (halfH * padH) / tan;
-      let dist = Math.max(distW, distH) + 2.6;
+      let dist = Math.max(distW, distH) + (menu || falling ? 2.6 : 2.6 - 1.0 * farness);
       dist = clamp(dist, 7.5, 105);
 
       // Desired vertical centre of the still life (CSS px fraction).
@@ -1198,6 +1232,113 @@
       ctx.restore();
     }
 
+
+    /* ---------------- Optional trajectory assist -------------------------
+     * A quiet dotted parabola in the studio's old-gold / graphite palette.
+     * It is fed exact predicted points by game.js (same maths as the jump):
+     * paper-coloured halo + ink-gold dots stay legible over cream, sky, coral
+     * and dark music blocks; the landing reticle is solid old-gold when the
+     * release lands on the target block, dashed coral when it would miss.
+     * Drawn in the 2D overlay, below float text and particles; no animation,
+     * no neon, no text, nothing when the option is off or not charging.
+     * ------------------------------------------------------------------- */
+    _drawAssist(ctx, assist) {
+      const pts = [];
+      for (const p of assist.points) {
+        const sp = this.project(p.x, p.y, p.footY);
+        pts.push(sp);
+      }
+      if (pts.length < 2) return;
+      const s = clamp(viewScale(this.W, this.H), 0.85, 1.25);
+      const on = !!assist.onTarget;
+      const core = on ? '#7E5E2E' : '#B05B4B';
+      const halo = 'rgba(247, 243, 235, .92)';
+      const n = pts.length;
+
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      // Dotted arc: slightly larger/stronger near the pawn, tapering toward
+      // the landing point. Halo first so every dot reads on any block colour.
+      // Skip the first two samples: at p=0/0.06 the dots would sit on the
+      // porcelain pawn itself (reading like painted dots). The arc starts
+      // just off the piece and still ends exactly at the predicted foot.
+      for (let i = 2; i < n; i++) {
+        const p = i / (n - 1);
+        const pt = pts[i];
+        const r = (2.15 - 0.95 * p) * s;
+        const a = 0.94 - 0.22 * p;
+
+        ctx.globalAlpha = 0.9;
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, r + 1.5 * s, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.globalAlpha = a;
+        ctx.fillStyle = core;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Landing reticle at the exact predicted foot point on the block top.
+      const end = this.project(assist.end.x, assist.end.y, assist.end.footY);
+      const ringR = 8.6 * s;
+      const drawRing = (alpha) => {
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.strokeStyle = halo;
+        ctx.lineWidth = 4.2 * s;
+        ctx.beginPath();
+        ctx.arc(end.x, end.y, ringR, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = core;
+        ctx.lineWidth = 1.55 * s;
+        if (!on) ctx.setLineDash([3.2 * s, 2.7 * s]);
+        ctx.beginPath();
+        ctx.arc(end.x, end.y, ringR, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      };
+      drawRing(0.96);
+
+      // Small centre mark: dot when landing, a quiet cross when missing.
+      ctx.save();
+      ctx.globalAlpha = 0.9;
+      if (on) {
+        ctx.fillStyle = halo;
+        ctx.beginPath();
+        ctx.arc(end.x, end.y, 3.3 * s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = core;
+        ctx.beginPath();
+        ctx.arc(end.x, end.y, 1.8 * s, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        ctx.strokeStyle = halo;
+        ctx.lineWidth = 3.4 * s;
+        ctx.beginPath();
+        ctx.moveTo(end.x - 3.4 * s, end.y - 3.4 * s);
+        ctx.lineTo(end.x + 3.4 * s, end.y + 3.4 * s);
+        ctx.moveTo(end.x + 3.4 * s, end.y - 3.4 * s);
+        ctx.lineTo(end.x - 3.4 * s, end.y + 3.4 * s);
+        ctx.stroke();
+        ctx.strokeStyle = core;
+        ctx.lineWidth = 1.35 * s;
+        ctx.beginPath();
+        ctx.moveTo(end.x - 3.4 * s, end.y - 3.4 * s);
+        ctx.lineTo(end.x + 3.4 * s, end.y + 3.4 * s);
+        ctx.moveTo(end.x + 3.4 * s, end.y - 3.4 * s);
+        ctx.lineTo(end.x - 3.4 * s, end.y + 3.4 * s);
+        ctx.stroke();
+      }
+      ctx.restore();
+      ctx.restore();
+    }
+
     _drawOverlay(frame) {
       const ctx = this.octx;
       const { W, H } = this;
@@ -1231,6 +1372,12 @@
         const c1 = tgt.special === 'music' ? '#E8CD92' : '#FFF4D8';
         this._star4(ctx, p.x - 44 * s, p.y - 16 + bob, 6.5 * s, c1, 0.85);
         this._star4(ctx, p.x + 50 * s, p.y - 30 - bob * 0.7, 4.2 * s, c1, 0.62);
+      }
+
+      // Optional trajectory assist: only while charging with the option on
+      // (frame.assist is null otherwise). Under particles/floats and HUD.
+      if (frame.assist && frame.assist.points && frame.assist.points.length > 1) {
+        this._drawAssist(ctx, frame.assist);
       }
 
       // 2D particles first: notes, sparkles, diamonds.

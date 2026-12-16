@@ -106,6 +106,7 @@
     best: 'jumpjump.best.v1',
     muted: 'jumpjump.muted.v1',
     playerId: 'jumpjump.playerId.v1',
+    assist: 'jumpjump.assist.v1',
   };
 
   // Optional public leaderboard. Stored as one JSON row on MantleDB's free
@@ -141,6 +142,7 @@
     score: $('score'),
     btnSound: $('btn-sound'),
     btnFullscreen: $('btn-fullscreen'),
+    btnAssist: $('btn-assist'),
     btnPause: $('btn-pause'),
     screenStart: $('screen-start'),
     btnStart: $('btn-start'),
@@ -186,6 +188,7 @@
     best: readBest(),
     bestAtRunStart: 0,
     muted: readMuted(),
+    assist: readAssist(),
     combo: 0,
     perfectCount: 0,
     maxCombo: 0,
@@ -265,6 +268,12 @@
     return readStore(STORAGE.muted, '0') === '1';
   }
 
+  // Optional trajectory assist. Off by default (the pure game is unchanged);
+  // the setting persists across runs/reloads like mute does.
+  function readAssist() {
+    return readStore(STORAGE.assist, '0') === '1';
+  }
+
   /* ============================================================
    *  Audio (safe wrappers)
    * ============================================================ */
@@ -307,6 +316,21 @@
     dom.btnSound.dataset.muted = String(state.muted);
     dom.btnSound.setAttribute('aria-pressed', String(state.muted));
     dom.btnSound.setAttribute('aria-label', state.muted ? '开启声音' : '关闭声音');
+  }
+
+  function syncAssistUi() {
+    if (!dom.btnAssist) return;
+    dom.btnAssist.dataset.assist = String(state.assist);
+    dom.btnAssist.setAttribute('aria-pressed', String(state.assist));
+    dom.btnAssist.setAttribute('aria-label', state.assist ? '关闭辅助抛物线' : '开启辅助抛物线');
+    dom.btnAssist.title = state.assist ? '辅助抛物线：开' : '辅助抛物线：关';
+  }
+
+  function toggleAssist() {
+    state.assist = !state.assist;
+    writeStore(STORAGE.assist, state.assist ? '1' : '0');
+    syncAssistUi();
+    sfx('playUi', state.assist ? 'toggle' : 'click');
   }
 
   function toggleMute() {
@@ -1212,6 +1236,92 @@
    *  Jump / landing
    * ============================================================ */
 
+  // Single source of truth for "does this exact landing point sit on the
+  // target block?" — used by resolveJump and by the optional assist preview
+  // (so the landing ring is right for boxes, cylinders, small blocks and edges).
+  function isOnTargetPoint(x, y, target) {
+    if (!target) return false;
+    const dx = x - target.x;
+    const dy = y - target.y;
+    if (target.shape === 'cylinder') {
+      const metric = Math.sqrt((dx / target.r) ** 2 + (dy / (target.r * 0.5)) ** 2);
+      return metric <= LAND_TOL_CYL;
+    }
+    return Math.abs(dx) / target.r + Math.abs(dy) / (target.r * 0.5) <= LAND_TOL_BOX;
+  }
+
+  // Predict the current charge's flight: same aim, distance, arc and height
+  // interpolation as startJump()/getPlayerPose(). Purely local; no RNG, no
+  // network, no state changes — safe to call every frame and from test payloads.
+  function computeJumpPreview(power, holdMs) {
+    const cur = platforms[currentIndex];
+    const target = platforms[targetIndex];
+    if (!cur || !target) return null;
+    const shortHop = holdMs < SHORT_TAP_MS;
+    const startTopY = cur.topY ?? BLOCK_TOP;
+    const endTopY = target.topY ?? BLOCK_TOP;
+    if (shortHop) {
+      return { shortHop: true, power, holdMs, startX: player.x, startY: player.y, endX: player.x, endY: player.y, startTopY, endTopY, jumpDist: 0, arc: 0, onTarget: true, points: [] };
+    }
+    const aimX = target.x - player.x;
+    const aimY = target.y - player.y;
+    const aimDist = Math.hypot(aimX, aimY) || 1;
+    const dirX = aimX / aimDist;
+    const dirY = aimY / aimDist;
+    const jumpDist = JUMP_MIN + power * JUMP_RANGE;
+    const endX = player.x + dirX * jumpDist;
+    const endY = player.y + dirY * jumpDist;
+    const arc = 52 + 66 * power + Math.max(0, endTopY - startTopY) / AIR_SCALE * 0.10;
+    const points = [];
+    const STEPS = 16;
+    for (let i = 0; i <= STEPS; i++) {
+      const p = i / STEPS;
+      points.push({
+        x: player.x + (endX - player.x) * p,
+        y: player.y + (endY - player.y) * p,
+        footY: lerp(startTopY, endTopY, p) + arc * AIR_SCALE * 4 * p * (1 - p),
+        p,
+      });
+    }
+    return {
+      shortHop: false,
+      power,
+      holdMs,
+      dirX,
+      dirY,
+      jumpDist,
+      startX: player.x,
+      startY: player.y,
+      startTopY,
+      endTopY,
+      endX,
+      endY,
+      arc,
+      onTarget: isOnTargetPoint(endX, endY, target),
+      points,
+    };
+  }
+
+  function getAssistState() {
+    if (!state.assist) return { enabled: false, visible: false, preview: null };
+    if (state.mode !== 'charging') return { enabled: true, visible: false, preview: null };
+    const preview = computeJumpPreview(charge.power, charge.holdMs);
+    return { enabled: true, visible: !!(preview && !preview.shortHop), preview };
+  }
+
+  function getAssistFrame() {
+    const a = getAssistState();
+    if (!a.visible || !a.preview) return null;
+    const p = a.preview;
+    return {
+      points: p.points,
+      end: { x: p.endX, y: p.endY, footY: p.endTopY },
+      onTarget: p.onTarget,
+      power: p.power,
+      clock: state.clock,
+    };
+  }
+
   function startJump({ power, holdMs, shortHop }) {
     const cur = platforms[currentIndex];
     const target = platforms[targetIndex];
@@ -1519,14 +1629,7 @@
     const dy = j.endY - target.y;
     const dist = Math.hypot(dx, dy);
 
-    let onTarget;
-    if (target.shape === 'cylinder') {
-      const metric = Math.sqrt((dx / target.r) ** 2 + (dy / (target.r * 0.5)) ** 2);
-      onTarget = metric <= LAND_TOL_CYL;
-    } else {
-      const metric = Math.abs(dx) / target.r + Math.abs(dy) / (target.r * 0.5);
-      onTarget = metric <= LAND_TOL_BOX;
-    }
+    const onTarget = isOnTargetPoint(j.endX, j.endY, target);
 
     if (!onTarget) {
       startFall(j);
@@ -1751,6 +1854,7 @@
       targetIndex,
       player: getPlayerPose(),
       chargePower: charge.power,
+      assist: getAssistFrame(),
     };
   }
 
@@ -1783,6 +1887,11 @@
   function isControlTarget(target) {
     if (!target || typeof target.closest !== 'function') return false;
     return !!target.closest('button, a, input, textarea, select, [role="button"]');
+  }
+
+  function isEditableTarget(target) {
+    if (!target || typeof target.closest !== 'function') return false;
+    return !!target.closest('input, textarea, select, [contenteditable="true"]');
   }
 
   function onPointerDown(e) {
@@ -1831,9 +1940,7 @@
       }
       return;
     }
-    if (e.target && typeof e.target.closest === 'function' && e.target.closest('input, textarea, select, [contenteditable="true"]')) {
-      return;
-    }
+    if (isEditableTarget(e.target)) return;
 
     if (isSpace) {
       if (e.repeat) {
@@ -2047,9 +2154,27 @@
     document.addEventListener('visibilitychange', onVisibilityChange);
     document.addEventListener('fullscreenchange', onFullscreenChange);
     document.addEventListener('webkitfullscreenchange', onFullscreenChange);
-    document.addEventListener('contextmenu', (e) => {
-      if (e.target === dom.canvas) e.preventDefault();
+    // Selection / drag / long-press-callout guards. Mobile long press is the
+    // charge input, so the browser must never start a text/canvas selection or
+    // show a context/callout sheet; the leaderboard ID input remains editable.
+    document.addEventListener('selectstart', (e) => {
+      if (!isEditableTarget(e.target)) e.preventDefault();
     });
+    document.addEventListener('dragstart', (e) => {
+      if (!isEditableTarget(e.target)) e.preventDefault();
+    });
+    document.addEventListener('contextmenu', (e) => {
+      if (!isEditableTarget(e.target)) e.preventDefault();
+    });
+    if (dom.canvas) {
+      // Non-passive touch guards on the game surface: pointerdown.preventDefault
+      // alone does not suppress the native long-press gesture on mobile.
+      for (const type of ['touchstart', 'touchmove']) {
+        dom.canvas.addEventListener(type, (e) => {
+          if (e.cancelable) e.preventDefault();
+        }, { passive: false });
+      }
+    }
 
     wireButton(dom.btnStart, () => startRun());
     wireButton(dom.btnRetry, () => {
@@ -2072,6 +2197,10 @@
       unlockAudio();
       sfx('playUi', 'click');
       toggleFullscreen();
+    });
+    wireButton(dom.btnAssist, () => {
+      unlockAudio();
+      toggleAssist();
     });
     wireButton(dom.btnBoardOpen, () => openBoard('menu'));
     wireButton(dom.btnBoardJoin, () => openBoard('gameover'));
@@ -2215,6 +2344,24 @@
         joinAria: dom.btnBoardJoin ? dom.btnBoardJoin.getAttribute('aria-label') : null,
       },
       fullscreen: !!(document.fullscreenElement || document.webkitFullscreenElement),
+      assist: (() => {
+        const a = getAssistState();
+        const p = a.preview;
+        return {
+          enabled: a.enabled,
+          visible: a.visible,
+          shortHop: p ? p.shortHop : null,
+          power: p ? r3(p.power) : r3(charge.power),
+          holdMs: r1(charge.holdMs),
+          onTarget: p ? p.onTarget : null,
+          distance: p ? r1(p.jumpDist) : null,
+          arc: p ? r2(p.arc) : null,
+          endWorld: p ? { x: r1(p.endX), y: r1(p.endY) } : null,
+          end: p ? (() => { const e = screenOf(p.endX, p.endY, p.endTopY); return { x: r1(e.x), y: r1(e.y) }; })() : null,
+          pointCount: p ? p.points.length : 0,
+          points: p && p.points.length ? p.points.map((q) => { const sp = screenOf(q.x, q.y, q.footY); return { x: r1(sp.x), y: r1(sp.y), footY: r2(q.footY) }; }) : [],
+        };
+      })(),
       rules: {
         shortTapMs: SHORT_TAP_MS,
         perfectReplacesBase: true,
@@ -2289,6 +2436,7 @@
   function init() {
     setupAudio();
     syncSoundUi();
+    syncAssistUi();
     syncFullscreenUi();
     buildInitialScene();
     scene = new window.JumpScene(dom.canvas);

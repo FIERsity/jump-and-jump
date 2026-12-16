@@ -329,6 +329,16 @@ async function dom(page) {
         active: data("#btn-fullscreen", "active"),
         hidden: hidden("#btn-fullscreen"),
       },
+      assist: {
+        present: !!q("#btn-assist"),
+        pressed: attr("#btn-assist", "aria-pressed"),
+        state: data("#btn-assist", "assist"),
+        label: attr("#btn-assist", "aria-label"),
+        title: q("#btn-assist") ? q("#btn-assist").title : null,
+        color: q("#btn-assist") ? getComputedStyle(q("#btn-assist")).color : null,
+        opacity: q("#btn-assist") ? Number(getComputedStyle(q("#btn-assist")).opacity) : null,
+        icon: q("#btn-assist .icon-assist") ? getComputedStyle(q("#btn-assist .icon-assist")).display : null,
+      },
       active: document.activeElement ? document.activeElement.id || document.activeElement.tagName : null,
       mutedStore: store("jumpjump.muted.v1"),
       bestStore: store("jumpjump.best.v1"),
@@ -399,6 +409,14 @@ function checkDom(label, s, d, opts = {}) {
   }
   // Trophy entries are icon + CSS-generated visible label (so poster/gameover
   // innerText stays the minimal set); accessible names carry the meaning.
+  const assistOn = !!(s.assist && s.assist.enabled);
+  eq(`${label}: assist toggle accessible state matches state (default off)`, {
+    present: d.assist.present, pressed: d.assist.pressed, dataAssist: d.assist.state, label: d.assist.label, title: d.assist.title,
+  }, {
+    present: true, pressed: String(assistOn), dataAssist: String(assistOn),
+    label: assistOn ? "关闭辅助抛物线" : "开启辅助抛物线",
+    title: assistOn ? "辅助抛物线：开" : "辅助抛物线：关",
+  });
   const joinDone = !!s.board.submitted;
   eq(`${label}: leaderboard entry accessible names + generated labels`, {
     startAria: d.board.startAria, startLabel: d.board.startLabel, startAfter: d.board.startAfter,
@@ -435,6 +453,7 @@ const RECT_SELECTORS = [
   ".hud-actions",
   "#btn-sound",
   "#btn-fullscreen",
+  "#btn-assist",
   "#btn-pause",
   "#screen-start",
   ".start-top",
@@ -696,7 +715,14 @@ async function contrastShot(ctx, page, vpName, stateName, pngName, whitelist, g)
 }
 
 async function canvasInfo(page) {
-  return page.evaluate(() => {
+  // Headless SwiftShader occasionally returns a cleared buffer to drawImage
+  // right after a large resize even though the WebGL frame is fine (all-black
+  // sample, gl=true, next viewport fine). Give the renderer a tick, force a
+  // redraw and re-read up to 3 more times; the painted/corner assertions are
+  // unchanged and still fail if the canvas genuinely stays blank.
+  let out = null;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    out = await page.evaluate(() => {
     const c = document.querySelector("#game");
     const ctx = c.getContext("webgl2") || c.getContext("webgl");
     const out = { painted: false, distinct: 0, corners: [], glow: false };
@@ -723,7 +749,12 @@ async function canvasInfo(page) {
     }
     out.webgl = !!ctx;
     return out;
-  });
+    });
+    if (out.painted && out.distinct >= 8) break;
+    await page.waitForTimeout(110);
+    await page.evaluate(() => { if (typeof window.advanceTime === "function") window.advanceTime(0); });
+  }
+  return out;
 }
 
 /** Warm paper background (reference #F2EDE3) at the four corners of the canvas. */
@@ -966,7 +997,7 @@ async function scenarioMainFlow() {
   check("idle: start overlay closed", s.overlays.start === false && !d.overlays.start.includes("is-open") && d.aria.start === "true");
   check("idle: HUD visible (bare score + ghost controls only)", d.hud.visibility === "visible" && Number(d.hud.opacity) > 0.9, d.hud);
   check("idle: score is top-left and large (>=36px)", g["#score"].l >= 8 && g["#score"].t >= 8 && g["#score"].b <= 100 && d.scoreFont >= 36, { box: g["#score"], font: d.scoreFont });
-  check("idle: three icon controls top-right, each 44x44", ["#btn-sound", "#btn-fullscreen", "#btn-pause"].every((k) => g[k] && g[k].w >= 44 && g[k].h >= 44) && g[".hud-actions"].r <= vp.width - 4 && g[".hud-actions"].t <= 24, { actions: g[".hud-actions"] });
+  check("idle: four icon controls top-right (sound, fullscreen, assist, pause), each 44x44", ["#btn-sound", "#btn-fullscreen", "#btn-assist", "#btn-pause"].every((k) => g[k] && g[k].w >= 44 && g[k].h >= 44) && g[".hud-actions"].r <= vp.width - 4 && g[".hud-actions"].t <= 24, { actions: g[".hud-actions"] });
   check("idle: score and controls do not overlap", !rectOverlap(g["#score"], g[".hud-actions"]), { score: g["#score"], actions: g[".hud-actions"] });
   check("idle: HUD floats clear of the 3D still life (no overlap with anchors)", anchors.every((a) => a.y - 55 >= Math.max(g["#score"].b, g[".hud-actions"].b)), { anchors, hudBottom: Math.max(g["#score"].b, g[".hud-actions"].b) });
   check("idle: middle of screen is clear (elementFromPoint centre = canvas)", d.centerHit === "game", d.centerHit);
@@ -1341,6 +1372,14 @@ async function scenarioPauseFlow() {
   await page.keyboard.press("Escape");
   await adv(page, 60);
   await sleep(page, 450);
+  // Let the pause veil's .22s visibility/opacity transition finish before reading innerText
+  // (fixed sleeps flaked once under load); then wait for the HUD fade-in.
+  await waitOverlayClosed(page, "#screen-pause");
+  try {
+    await page.waitForFunction(() => Number(getComputedStyle(document.querySelector("#hud")).opacity) > 0.9, undefined, { timeout: 1500 });
+  } catch {
+    /* the opacity assertion below reports it */
+  }
   s = await state(page);
   d = await dom(page);
   eq("resume-after-charge-pause (Esc): idle, no accidental jump", { mode: s.mode, score: s.score, combo: s.combo, copy: d.innerText }, { mode: "idle", score: 0, combo: 0, copy: "0" });
@@ -1921,6 +1960,7 @@ async function scenarioInputFlow() {
 
   /* short tap (<110ms): safe in-place hop, +0, same combo/position, target unchanged */
   await adv(page, 400);
+  await adv(page, 320); // let the tighter v7 camera finish easing to the current target before sampling screen px
   {
     const before = await state(page);
     await page.mouse.move(pt.x, pt.y);
@@ -1931,6 +1971,7 @@ async function scenarioInputFlow() {
     await adv(page, 100);
     eq("short tap: short hop is jumping", (await state(page)).mode, "jumping");
     await adv(page, 400);
+    await adv(page, 260); // ...and after the in-place hop; world position is identical, only camera ease can shift screen px
     await sleep(page, 220);
     s = await state(page);
     d = await dom(page);
@@ -3356,6 +3397,311 @@ async function scenarioLeaderboardLayouts() {
 
 
 /* ================================================================== */
+/* Scenario 8g — v7 touch guards + optional trajectory assist           */
+/* ================================================================== */
+
+async function scenarioTouchAssist() {
+  const vp = { width: 390, height: 844 };
+  const pt = POINT(vp);
+  const { ctx, page } = await newPage(vp, { hasTouch: true, isMobile: true, deviceScaleFactor: 2 });
+  const cdp = await ctx.newCDPSession(page);
+  const touchStart = (x, y) => cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }] });
+  const touchMove = (x, y) => cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y, id: 1 }] });
+  const touchEnd = () => cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+
+  let s = await state(page);
+  let d = await dom(page);
+  await checkDom("v7 menu", s, d);
+  eq("v7 menu: copy still the minimal poster set", d.innerText, "跳一跳 JUMP · JUMP 开始");
+  eq("v7 assist: defaults OFF (no stored setting, aria-pressed=false, quiet icon)", { enabled: s.assist.enabled, pressed: d.assist.pressed, state: d.assist.state, label: d.assist.label, title: d.assist.title, store: await page.evaluate(() => localStorage.getItem("jumpjump.assist.v1")) }, { enabled: false, pressed: "false", state: "false", label: "开启辅助抛物线", title: "辅助抛物线：关", store: null });
+  check("v7 assist: hidden HUD still has all four controls (assist 44px, not in innerText)", d.assist.present === true && d.innerText.indexOf("辅助") === -1, { present: d.assist.present });
+
+  // ---- selection / callout / drag guards: computed styles + synthetic events ----
+  const guard = await page.evaluate(() => {
+    const q = (sel) => document.querySelector(sel);
+    const cs = (el) => getComputedStyle(el);
+    const fire = (target, type) => { const e = new Event(type, { bubbles: true, cancelable: true }); target.dispatchEvent(e); return e.defaultPrevented; };
+    const canvas = q("#game"), app = q("#app"), title = q("#start-title"), input = q("#board-id"), list = q("#board-list"), score = q("#score");
+    return {
+      appSelect: cs(app).userSelect, bodySelect: cs(document.body).userSelect, canvasSelect: cs(canvas).userSelect, scoreSelect: cs(score).userSelect, inputSelect: cs(input).userSelect,
+      canvasCallout: cs(canvas).getPropertyValue("-webkit-touch-callout"), appCallout: cs(app).getPropertyValue("-webkit-touch-callout"),
+      canvasDraggable: canvas.draggable, listTouch: cs(list).touchAction,
+      selectstartCanvas: fire(canvas, "selectstart"), selectstartTitle: fire(title, "selectstart"), selectstartInput: fire(input, "selectstart"),
+      contextmenuCanvas: fire(canvas, "contextmenu"), contextmenuTitle: fire(title, "contextmenu"), contextmenuInput: fire(input, "contextmenu"),
+      dragstartCanvas: fire(canvas, "dragstart"), dragstartTitle: fire(title, "dragstart"), dragstartInput: fire(input, "dragstart"),
+      touchstartCanvas: fire(canvas, "touchstart"), touchmoveCanvas: fire(canvas, "touchmove"),
+      touchstartInput: fire(input, "touchstart"), touchstartButton: fire(q("#btn-start"), "touchstart"),
+    };
+  });
+  eq("v7 long-press: app/body/canvas/score compute user-select:none; ID input stays selectable text", { app: guard.appSelect, body: guard.bodySelect, canvas: guard.canvasSelect, score: guard.scoreSelect, input: guard.inputSelect }, { app: "none", body: "none", canvas: "none", score: "none", input: "text" });
+  check("v7 long-press: canvas not draggable; board list keeps pan-y scrolling; callout locked where exposed", guard.canvasDraggable === false && guard.listTouch === "pan-y" && [guard.canvasCallout, guard.appCallout].every((v) => v === "" || v === "none"), { draggable: guard.canvasDraggable, listTouch: guard.listTouch, canvasCallout: guard.canvasCallout, appCallout: guard.appCallout });
+  check("v7 long-press: selectstart/contextmenu/dragstart prevented on surface & title, allowed on the ID input", guard.selectstartCanvas && guard.selectstartTitle && !guard.selectstartInput && guard.contextmenuCanvas && guard.contextmenuTitle && !guard.contextmenuInput && guard.dragstartCanvas && guard.dragstartTitle && !guard.dragstartInput, { guard });
+  check("v7 long-press: canvas touchstart/touchmove default-prevented; buttons/input untouched", guard.touchstartCanvas && guard.touchmoveCanvas && !guard.touchstartInput && !guard.touchstartButton, { touchstartCanvas: guard.touchstartCanvas, touchmoveCanvas: guard.touchmoveCanvas, touchstartInput: guard.touchstartInput, touchstartButton: guard.touchstartButton });
+
+  // ---- HUD: four controls fit at 390 ----
+  await startRun(page);
+  s = await state(page);
+  d = await dom(page);
+  let g = await geometry(page);
+  const iconSels = ["#btn-sound", "#btn-fullscreen", "#btn-assist", "#btn-pause"];
+  check("v7 HUD: four 44px controls (sound/fullscreen/assist/pause), inside viewport, clear of score", iconSels.every((k) => g[k] && g[k].w >= 44 && g[k].h >= 44 && withinViewport(g[k], vp.width, vp.height, 1)) && g[".hud-actions"].r <= vp.width - 4 && !rectOverlap(g["#score"], g[".hud-actions"]), { icons: iconSels.map((k) => g[k]), actions: g[".hud-actions"], score: g["#score"] });
+  await checkDom("v7 idle assist off", s, d);
+
+  // ---- toggle assist ON via the HUD icon while idle ----
+  await page.tap("#btn-assist");
+  await sleep(page, 190);
+  s = await state(page);
+  d = await dom(page);
+  eq("v7 assist toggle ON: idle, no charge, aria/data/title/store updated", { enabled: s.assist.enabled, visible: s.assist.visible, mode: s.mode, charging: s.charge.active, pressed: d.assist.pressed, state: d.assist.state, label: d.assist.label, title: d.assist.title, store: await page.evaluate(() => localStorage.getItem("jumpjump.assist.v1")) }, { enabled: true, visible: false, mode: "idle", charging: false, pressed: "true", state: "true", label: "关闭辅助抛物线", title: "辅助抛物线：开", store: "1" });
+  check("v7 assist ON: icon turns old-gold at full opacity (state visible without text)", d.assist.color === "rgb(126, 94, 46)" && d.assist.opacity > 0.9, { color: d.assist.color, opacity: d.assist.opacity });
+  await checkDom("v7 idle assist on", s, d);
+
+  // short charge (<110ms): short hop predicted, no arc
+  await touchStart(pt.x, pt.y);
+  await adv(page, 70);
+  await sleep(page, 30);
+  s = await state(page);
+  check("v7 assist <110ms: short-hop predicted, arc hidden (no false parabola)", s.mode === "charging" && s.assist.enabled === true && s.assist.visible === false && s.assist.shortHop === true && s.assist.pointCount === 0, { mode: s.mode, assist: s.assist });
+  await touchEnd();
+  await adv(page, 420);
+  await sleep(page, 260);
+  s = await state(page);
+  eq("v7 short-hop release: stays put, score 0, no arc; assist stays enabled", { mode: s.mode, score: s.score, visible: s.assist.visible, enabled: s.assist.enabled }, { mode: "idle", score: 0, visible: false, enabled: true });
+
+  // ---- real long press (700ms+ real hold under CDP touch), then advance to ~390ms ----
+  await touchStart(pt.x, pt.y);
+  await sleep(page, 700);
+  await touchMove(pt.x + 6, pt.y + 2);
+  await sleep(page, 60);
+  await adv(page, 390);
+  await sleep(page, 40);
+  s = await state(page);
+  d = await dom(page);
+  const selInfo = await page.evaluate(() => ({ text: window.getSelection().toString(), ranges: window.getSelection().rangeCount, active: document.activeElement ? document.activeElement.id || document.activeElement.tagName : null }));
+  check("v7 long-press 700ms+ real touch: still charging, no selection, no focus stolen, no pointercancel", s.mode === "charging" && s.charge.active === true && s.charge.holdMs > 350 && selInfo.text === "" && selInfo.ranges === 0, { mode: s.mode, charge: s.charge, selInfo });
+  check("v7 assist on-target at ~390ms: visible arc, 17 samples, landing predicted on the box", s.assist.visible === true && s.assist.pointCount === 17 && s.assist.points.length === 17 && s.assist.onTarget === true, { hold: s.charge.holdMs, onTarget: s.assist.onTarget, pointCount: s.assist.pointCount });
+  const ap = s.assist.points;
+  const apMid = ap[8];
+  const chordY = (ap[0].y + ap[ap.length - 1].y) / 2;
+  check("v7 assist arc: a real curve (midpoint above chord), ends at the landing reticle, all samples inside viewport", apMid.y < chordY - 8 && Math.hypot(ap[ap.length - 1].x - s.assist.end.x, ap[ap.length - 1].y - s.assist.end.y) < 2 && ap.every((p) => p.x >= 2 && p.x <= vp.width - 2 && p.y >= 2 && p.y <= vp.height - 2), { mid: apMid, chordY, end: s.assist.end, minX: Math.min(...ap.map((p) => p.x)), maxX: Math.max(...ap.map((p) => p.x)), minY: Math.min(...ap.map((p) => p.y)), maxY: Math.max(...ap.map((p) => p.y)) });
+  await checkDom("v7 charging assist on", s, d);
+  await shot(page, "assist-ontarget.png", 60);
+  const preLanding = s.assist;
+  await touchEnd();
+  await adv(page, 1200);
+  await sleep(page, 280);
+  s = await state(page);
+  check("v7 assist parity: releasing at the predicted on-target point lands exactly at the predicted end", s.mode === "idle" && s.score === 2 && Math.hypot(s.player.worldX - preLanding.endWorld.x, s.player.worldY - preLanding.endWorld.y) <= 0.25, { mode: s.mode, score: s.score, player: { x: s.player.worldX, y: s.player.worldY }, predicted: preLanding.endWorld, assist: s.assist });
+
+  // ---- jump 2 (mid) → target 3 is the dark music box: arc must read on a dark block ----
+  s = await state(page);
+  check("v7 after first landing: idle on the next target (any band; jump 2 will reveal the music box)", s.mode === "idle" && s.target && s.target.distance > 0 && s.score === 2, { band: s.target.band, distance: s.target.distance, score: s.score });
+  await touchStart(pt.x, pt.y);
+  await adv(page, s.target.holdMs.ideal);
+  await touchEnd();
+  await adv(page, 1200);
+  await sleep(page, 260);
+  s = await state(page);
+  check("v7 jump 2 landed: next target is the music box (special=music) with assist still on", s.mode === "idle" && s.target.special === "music" && s.assist.enabled === true, { special: s.target.special, target: s.target.band, score: s.score });
+  const musicHold = Math.min(s.target.holdMs.ideal, s.target.holdMs.perfectMax - 10);
+  await touchStart(pt.x, pt.y);
+  await adv(page, musicHold);
+  await sleep(page, 40);
+  s = await state(page);
+  check("v7 assist over the dark music block: visible gold arc + on-target reticle", s.assist.visible === true && s.assist.onTarget === true && s.assist.pointCount === 17, { hold: s.charge.holdMs, onTarget: s.assist.onTarget, targetSpecial: s.target.special });
+  await shot(page, "assist-music.png", 60);
+  await checkDom("v7 charging over music block", s, await dom(page));
+  await touchEnd();
+  await adv(page, 1200);
+  await sleep(page, 260);
+
+  // ---- next target (whatever its band): overcharge → miss marker, fall/gameover, arc off ----
+  s = await state(page);
+  check("v7 after music: landed and idle on a fresh target (setup for miss)", s.mode === "idle" && s.score > 0, { mode: s.mode, score: s.score, nextBand: s.target.band, nextDist: s.target.distance });
+  const preMissScore = s.score;
+  await touchStart(pt.x, pt.y);
+  await adv(page, 1000);
+  await sleep(page, 40);
+  s = await state(page);
+  check("v7 assist overcharge: arc grows outward and switches to the dashed coral miss reticle", s.assist.visible === true && s.assist.onTarget === false && s.assist.pointCount === 17 && s.assist.distance > 250, { hold: s.charge.holdMs, distance: s.assist.distance, onTarget: s.assist.onTarget });
+  check("v7 assist overcharge: assist-aware camera keeps the whole arc and miss reticle inside the viewport", s.assist.points.every((p) => p.x >= 2 && p.x <= vp.width - 2 && p.y >= 2 && p.y <= vp.height - 2) && s.assist.end.x >= 2 && s.assist.end.x <= vp.width - 2 && s.assist.end.y >= 2 && s.assist.end.y <= vp.height - 2, { end: s.assist.end, minX: Math.min(...s.assist.points.map((p) => p.x)), maxX: Math.max(...s.assist.points.map((p) => p.x)), minY: Math.min(...s.assist.points.map((p) => p.y)), maxY: Math.max(...s.assist.points.map((p) => p.y)) });
+  await shot(page, "assist-miss.png", 60);
+  await touchEnd();
+  await adv(page, 2200);
+  await page.waitForFunction(() => JSON.parse(window.render_game_to_text()).mode === "gameover", undefined, { timeout: 8000 });
+  await sleep(page, 300);
+  s = await state(page);
+  d = await dom(page);
+  check("v7 assist hidden once the jump ends in gameover; score kept + copy minimal", s.mode === "gameover" && s.score === preMissScore && s.assist.enabled === true && s.assist.visible === false && s.assist.pointCount === 0 && d.innerText === expectedCopy(s) && d.innerText.endsWith("再来一局 返回首页"), { mode: s.mode, score: s.score, preMissScore, enabled: s.assist.enabled, visible: s.assist.visible, points: s.assist.pointCount, txt: d.innerText, expected: expectedCopy(s) });
+  await checkDom("v7 gameover assist on", s, d);
+  await shot(page, "assist-gameover.png", 60);
+
+  // ---- persistence across reload: assist stays ON; start a run, observe arc, turn OFF, observe it disappear ----
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await page.waitForFunction(() => typeof window.render_game_to_text === "function");
+  await sleep(page, 1500);
+  await adv(page, 0);
+  s = await state(page);
+  d = await dom(page);
+  eq("v7 reload: assist stays ON in menu; 4-icon HUD ready; no arc while not charging", { mode: s.mode, enabled: s.assist.enabled, visible: s.assist.visible, pressed: d.assist.pressed, store: await page.evaluate(() => localStorage.getItem("jumpjump.assist.v1")) }, { mode: "menu", enabled: true, visible: false, pressed: "true", store: "1" });
+  await checkDom("v7 after reload menu", s, d);
+  await startRun(page);
+  s = await state(page);
+  check("v7 reload: assist enabled at idle after start, still hidden until charge", s.mode === "idle" && s.assist.enabled === true && s.assist.visible === false, { mode: s.mode, assist: s.assist });
+  const reloadHold = s.target.holdMs.ideal;
+  await touchStart(pt.x, pt.y);
+  await adv(page, reloadHold);
+  await sleep(page, 30);
+  s = await state(page);
+  check("v7 reload: charging shows the arc again (persisted option works) and predicts the target", s.mode === "charging" && s.assist.visible === true && s.assist.onTarget === true && s.charge.holdMs > reloadHold - 20, { mode: s.mode, onTarget: s.assist.onTarget, hold: s.charge.holdMs });
+  await touchEnd();
+  await adv(page, 1200);
+  await sleep(page, 260);
+  s = await state(page);
+  check("v7 reload: landing near ideal scores a perfect 2", s.mode === "idle" && s.score === 2, { mode: s.mode, score: s.score });
+
+  await page.tap("#btn-assist");
+  await sleep(page, 190);
+  s = await state(page);
+  d = await dom(page);
+  eq("v7 assist toggle OFF: store '0', aria/data back to off, gold removed", { enabled: s.assist.enabled, pressed: d.assist.pressed, state: d.assist.state, label: d.assist.label, store: await page.evaluate(() => localStorage.getItem("jumpjump.assist.v1")), color: d.assist.color }, { enabled: false, pressed: "false", state: "false", label: "开启辅助抛物线", store: "0", color: "rgb(30, 31, 34)" });
+  await touchStart(pt.x, pt.y);
+  await adv(page, 75);
+  await sleep(page, 30);
+  s = await state(page);
+  check("v7 assist OFF: charging shows no arc and no preview samples", s.mode === "charging" && s.assist.enabled === false && s.assist.visible === false && s.assist.pointCount === 0 && s.assist.points.length === 0, { mode: s.mode, assist: s.assist });
+  await touchEnd();
+  await adv(page, 420);
+  await sleep(page, 220);
+  await checkDom("v7 idle assist off again", await state(page), await dom(page));
+  note("v7 touch/assist: long-press selection guards verified via computed user-select:none + prevented selectstart/contextmenu/dragstart/touchstart; real CDP touch held 700ms+ still charged; assist default off, toggled via 4th HUD icon, persisted; arc math matches jump; landing on target at predicted point; hidden <110ms short-hop, on gameover, and when off; works over dark music block; miss reticle shown on overcharge");
+  await page.context().close();
+}
+
+/* ================================================================== */
+/* Scenario 8h — camera distance readability (no timing changes)        */
+/* ================================================================== */
+
+async function scenarioCameraDistance() {
+  const vp = { width: 390, height: 844 };
+  const pt = POINT(vp);
+  const { page } = await newPage(vp);
+  await startRun(page);
+  const samples = [];
+  const framingBad = [];
+  const seenShot = {};
+  const camDist = async () => page.evaluate(() => (window.__jumpScene && window.__jumpScene.cam ? window.__jumpScene.cam.dist : null));
+  for (let i = 0; i < 42; i++) {
+    await sleep(page, 100);
+    await adv(page, 300);
+    await sleep(page, 35);
+    const s = await state(page);
+    if (s.mode !== "idle") break;
+    const t = s.target;
+    const c = s.current;
+    // Band mix is random-ish: keep sampling (perfect jumps) until near/mid/far
+    // each have >=3 samples and n>=20 (normally 23–30 jumps; up to 42).
+    const cnt = (b) => samples.filter((x) => x.band === b).length;
+    if (samples.length >= 20 && cnt("near") >= 3 && cnt("mid") >= 3 && cnt("far") >= 3) break;
+    const screenGap = Math.hypot(t.x - c.x, t.y - c.y);
+    const cd = await camDist();
+    samples.push({ i: i + 1, band: t.band, world: t.distance, ideal: t.holdMs.ideal, screen: +screenGap.toFixed(1), camDist: cd == null ? null : +cd.toFixed(2), targetX: t.x, targetY: t.y, targetR: t.r, curX: c.x, curY: c.y, curR: c.r, playerX: s.player.x, playerY: s.player.y });
+    // Framing: centers keep a margin, and a conservative r*1.05 footprint stays inside 390x844.
+    const centers = [t, c, s.player];
+    const centersOk = centers.every((p) => p.x >= 30 && p.x <= vp.width - 30 && p.y >= 30 && p.y <= vp.height - 30);
+    const extentsOk = [t, c].every((p) => p.x - p.r * 1.05 >= 0 && p.x + p.r * 1.05 <= vp.width && p.y - p.r * 1.05 >= 0 && p.y + p.r * 1.05 <= vp.height);
+    if (!centersOk || !extentsOk) framingBad.push({ i: i + 1, band: t.band, centersOk, extentsOk, target: { x: t.x, y: t.y, r: t.r }, cur: { x: c.x, y: c.y, r: c.r }, player: { x: s.player.x, y: s.player.y } });
+    if (["near", "mid", "far"].includes(t.band) && !seenShot[t.band]) {
+      seenShot[t.band] = true;
+      await shot(page, `camera-${t.band}.png`, 40);
+    }
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    await adv(page, t.holdMs.ideal);
+    await page.mouse.up();
+    await adv(page, 1200);
+    await sleep(page, 80);
+  }
+  const stats = {};
+  for (const b of ["near", "mid", "far"]) {
+    const arr = samples.filter((x) => x.band === b);
+    const avg = (k) => arr.reduce((a, x) => a + x[k], 0) / (arr.length || 1);
+    const perWorld = arr.map((x) => x.screen / x.world);
+    stats[b] = {
+      n: arr.length, screenAvg: +avg("screen").toFixed(1), screenMin: +Math.min(...arr.map((x) => x.screen)).toFixed(1), screenMax: +Math.max(...arr.map((x) => x.screen)).toFixed(1),
+      worldAvg: +avg("world").toFixed(1), holdAvg: +avg("ideal").toFixed(1), holdPerScreen: +(avg("ideal") / avg("screen")).toFixed(2),
+      screenPerWorld: +(perWorld.reduce((a, x) => a + x, 0) / (perWorld.length || 1)).toFixed(3),
+      camAvg: +avg("camDist").toFixed(2), camMin: +Math.min(...arr.map((x) => x.camDist)).toFixed(2), camMax: +Math.max(...arr.map((x) => x.camDist)).toFixed(2),
+    };
+  }
+  const n = samples.length;
+  check("v7 camera: sampled >=20 jumps with 3+ in near/mid/far (collect until enough)", n >= 20 && stats.near.n >= 3 && stats.mid.n >= 3 && stats.far.n >= 3, { n, stats });
+  check("v7 camera: far targets sit visibly far apart — every far sample >=242px and avg >=255px (v6 baseline: avg 239.9, min 223.4)", stats.far.screenMin >= 242 && stats.far.screenAvg >= 255, { near: stats.near, far: stats.far, farNearRatio: +(stats.far.screenAvg / stats.near.screenAvg).toFixed(2) });
+  check("v7 camera: far screen gap per world px materially higher than v6 baseline (>=1.20; baseline avg 1.117)", stats.far.screenPerWorld >= 1.2, { near: stats.near.screenPerWorld, far: stats.far.screenPerWorld, baseline: 1.117 });
+  check("v7 camera: far-band camera distance is tighter than v6 (avg <=45.5, max <=48.5; baseline avg 49.62, min 46.19) while near framing is kept", stats.far.camAvg <= 45.5 && stats.far.camMax <= 48.5 && stats.near.camAvg >= 30, { near: stats.near, far: stats.far });
+  check("v7 camera: screen gap grows near < mid < far", stats.near.screenAvg < stats.mid.screenAvg && stats.mid.screenAvg < stats.far.screenAvg, stats);
+  check("v7 camera: every sampled current/target/player stays framed (centers >=30px margin, block footprint r*1.05 inside viewport)", framingBad.length === 0, { bad: framingBad });
+  note(`v7 camera: near screen=${stats.near.screenAvg}px (${stats.near.screenMin}–${stats.near.screenMax}) hold=${stats.near.holdAvg}ms cam=${stats.near.camAvg}; mid screen=${stats.mid.screenAvg}px hold=${stats.mid.holdAvg}ms cam=${stats.mid.camAvg}; far screen=${stats.far.screenAvg}px (${stats.far.screenMin}–${stats.far.screenMax}) hold=${stats.far.holdAvg}ms cam=${stats.far.camAvg}; far/near screen=${(stats.far.screenAvg / stats.near.screenAvg).toFixed(2)}x; hold-per-px ratio=${(stats.far.holdPerScreen / stats.near.holdPerScreen).toFixed(2)}x; far screen/world=${stats.far.screenPerWorld}; v6 baseline same scenario: far/near screen=1.42x, far screen/world=1.117, far camAvg=49.62 (46.19–52.35), hold-per-px ratio=1.83x; no jump/hold constants changed`);
+  saveState("camera-distance.json", { stats, samples });
+  await page.context().close();
+}
+
+/* ================================================================== */
+/* Scenario 8i — assist layout across four viewports                    */
+/* ================================================================== */
+
+async function scenarioAssistLayouts() {
+  const viewports = [
+    { name: "assist-mobile-390x844", vp: { width: 390, height: 844 } },
+    { name: "assist-desktop-1440x900", vp: { width: 1440, height: 900 } },
+    { name: "assist-landscape-844x390", vp: { width: 844, height: 390 } },
+    { name: "assist-small-320x568", vp: { width: 320, height: 568 } },
+  ];
+  for (const { name, vp } of viewports) {
+    const W = vp.width;
+    const H = vp.height;
+    const pt = POINT(vp);
+    const { page } = await newPage(vp);
+    let s = await state(page);
+    let d = await dom(page);
+    eq(`${name}: menu copy still minimal with the 4th HUD icon`, d.innerText, "跳一跳 JUMP · JUMP 开始");
+    await checkDom(`${name} menu`, s, d);
+    await startRun(page);
+    s = await state(page);
+    d = await dom(page);
+    let g = await geometry(page);
+    const icons = ["#btn-sound", "#btn-fullscreen", "#btn-assist", "#btn-pause"];
+    check(`${name}: four HUD controls are 44px each, inside viewport, clear of score`, icons.every((k) => g[k] && g[k].w >= 44 && g[k].h >= 44 && withinViewport(g[k], W, H, 1)) && g[".hud-actions"].r <= W - 4 && !rectOverlap(g["#score"], g[".hud-actions"]), { icons: icons.map((k) => g[k]), actions: g[".hud-actions"], score: g["#score"] });
+    await page.click("#btn-assist");
+    await sleep(page, 180);
+    s = await state(page);
+    check(`${name}: assist ON via 4th icon at idle, no charge started`, s.assist.enabled === true && s.charge.active === false && s.mode === "idle", { enabled: s.assist.enabled, mode: s.mode });
+    const ideal = s.target.holdMs.ideal;
+    await page.mouse.move(pt.x, pt.y);
+    await page.mouse.down();
+    await adv(page, ideal);
+    await sleep(page, 50);
+    s = await state(page);
+    d = await dom(page);
+    g = await geometry(page);
+    const pts = s.assist.points;
+    const inViewport = pts.every((p) => p.x >= 1 && p.x <= W - 1 && p.y >= 1 && p.y <= H - 1) && s.assist.end && s.assist.end.x >= 1 && s.assist.end.x <= W - 1 && s.assist.end.y >= 1 && s.assist.end.y <= H - 1;
+    check(`${name}: charging with assist ON → 17-point arc + reticle, on-target, all inside viewport`, s.assist.visible === true && s.assist.pointCount === 17 && s.assist.onTarget === true && inViewport, { hold: s.charge.holdMs, onTarget: s.assist.onTarget, end: s.assist.end, minX: Math.min(...pts.map((p) => p.x)), maxX: Math.max(...pts.map((p) => p.x)), minY: Math.min(...pts.map((p) => p.y)), maxY: Math.max(...pts.map((p) => p.y)) });
+    eq(`${name}: arc draws over the scene without changing visible copy`, d.innerText, expectedCopy(s));
+    await checkDom(`${name} charging assist`, s, d);
+    await shot(page, `${name}-assist.png`, 60);
+    await page.mouse.up();
+    await adv(page, 1200);
+    await sleep(page, 220);
+    s = await state(page);
+    check(`${name}: releasing at ideal lands on target, score 2, arc gone`, s.mode === "idle" && s.score === 2 && s.assist.visible === false, { mode: s.mode, score: s.score, visible: s.assist.visible });
+    await page.context().close();
+  }
+  note("v7 assist layouts: 390x844, 1440x900, 844x390, 320x568: four 44px HUD icons fit without overlapping score; on-target arc + reticle stay inside viewport; charging copy remains the exact minimal set; release at ideal lands (score 2, arc hidden)");
+}
+
+
+/* ================================================================== */
 /* Scenario 9 — responsive layout + contrast + visual states per viewport
 /* ================================================================== */
 
@@ -3413,7 +3759,7 @@ async function scenarioLayout(name, vp) {
   await checkDom(`${name} idle`, s, d);
   check(`${name}: idle: HUD visible (computed)`, d.hud.visibility === "visible" && Number(d.hud.opacity) > 0.9, d.hud);
   check(`${name}: idle: score top-left & hit-safe (>=36px, inside viewport)`, g["#score"].l >= 8 && g["#score"].t >= 8 && g["#score"].b <= 100 && d.scoreFont >= 36, { box: g["#score"], font: d.scoreFont });
-  check(`${name}: idle: three icon controls top-right, each 44x44, inside viewport`, ["#btn-sound", "#btn-fullscreen", "#btn-pause"].every((k) => g[k] && g[k].w >= 44 && g[k].h >= 44 && withinViewport(g[k], W, H, 1)) && g[".hud-actions"].r <= W - 4, { actions: g[".hud-actions"] });
+  check(`${name}: idle: four icon controls top-right (sound, fullscreen, assist, pause), each 44x44, inside viewport`, ["#btn-sound", "#btn-fullscreen", "#btn-assist", "#btn-pause"].every((k) => g[k] && g[k].w >= 44 && g[k].h >= 44 && withinViewport(g[k], W, H, 1)) && g[".hud-actions"].r <= W - 4, { actions: g[".hud-actions"] });
   check(`${name}: idle: score and controls do not overlap`, !rectOverlap(g["#score"], g[".hud-actions"]), { score: g["#score"], actions: g[".hud-actions"] });
   check(`${name}: idle: HUD floats clear of the 3D still life`, anchors.every((a) => a.y - 55 >= Math.max(g["#score"].b, g[".hud-actions"].b)), { anchors, hudBottom: Math.max(g["#score"].b, g[".hud-actions"].b) });
   check(`${name}: idle: middle of screen clear (elementFromPoint centre = canvas)`, d.centerHit === "game", d.centerHit);
@@ -3559,6 +3905,9 @@ try {
   await runScenario("leaderboard (390x844): optional join after gameover, ID validation, submit, rank, keep-best, lost-update retry, keyboard isolation", scenarioLeaderboard);
   await runScenario("leaderboard-network (390x844): list error/retry/empty, submit failure + retry, error UI", scenarioLeaderboardNetwork);
   await runScenario("leaderboard-layouts (4 viewports): board overlay + form fit, tap targets, no overlap, contrast, copy unchanged", scenarioLeaderboardLayouts);
+  await runScenario("touch-assist (390x844 @2x, touch): long-press selection guards, 700ms touch charge, optional parabola assist toggle/arc/parity/persist, music-block arc, miss reticle", scenarioTouchAssist);
+  await runScenario("camera-distance (390x844): far/near screen gap and hold-per-pixel ratios after camera calibration, framing/no clipping, 24 perfect jumps", scenarioCameraDistance);
+  await runScenario("assist-layouts (4 viewports): four-icon HUD fit, on-target arc + reticle inside viewport, minimal copy unchanged", scenarioAssistLayouts);
   await runScenario("layout-mobile-390x844", () => scenarioLayout("mobile-390x844", { width: 390, height: 844 }));
   await runScenario("layout-desktop-1440x900", () => scenarioLayout("desktop-1440x900", { width: 1440, height: 900 }));
   await runScenario("layout-landscape-844x390", () => scenarioLayout("landscape-844x390", { width: 844, height: 390 }));
