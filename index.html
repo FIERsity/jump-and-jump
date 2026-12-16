@@ -67,6 +67,14 @@
           <strong id="start-best-value">0</strong>
         </p>
       </div>
+      <button id="btn-board-open" class="board-entry board-entry--start" type="button" aria-label="排行榜" title="排行榜" data-label="排行榜">
+        <svg class="icon board-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <path d="M5.4 19.8h13.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          <rect x="6.9" y="11.2" width="2.5" height="6.5" rx=".9" fill="currentColor"/>
+          <rect x="10.75" y="6.4" width="2.5" height="11.3" rx=".9" fill="currentColor"/>
+          <rect x="14.6" y="8.9" width="2.5" height="8.8" rx=".9" fill="currentColor"/>
+        </svg>
+      </button>
     </section>
 
     <!-- Pause: soft paper veil, pure typography. -->
@@ -104,6 +112,51 @@
         <div class="actions">
           <button id="btn-retry" class="btn btn--primary" type="button">再来一局</button>
           <button id="btn-home" class="btn btn--ghost" type="button">返回首页</button>
+        </div>
+      </div>
+      <button id="btn-board-join" class="board-entry board-entry--gameover" type="button" aria-label="加入排行榜" title="加入排行榜" data-label="上榜">
+        <svg class="icon board-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+          <path d="M5.4 19.8h13.2" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          <rect x="6.9" y="11.2" width="2.5" height="6.5" rx=".9" fill="currentColor"/>
+          <rect x="10.75" y="6.4" width="2.5" height="11.3" rx=".9" fill="currentColor"/>
+          <rect x="14.6" y="8.9" width="2.5" height="8.8" rx=".9" fill="currentColor"/>
+        </svg>
+      </button>
+    </section>
+
+    <!-- Leaderboard: soft paper veil; read-only from the menu, optional ID submit from gameover. -->
+    <section id="screen-board" class="screen screen--board screen--veil" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="board-title">
+      <div class="veil-inner board-inner">
+        <div class="board-head">
+          <div class="board-heading">
+            <h2 id="board-title" class="board-title">排行榜</h2>
+            <p class="board-subtitle">分数越高 · 排名越前</p>
+          </div>
+          <button id="btn-board-close" class="icon-btn board-close" type="button" aria-label="关闭排行榜" title="关闭排行榜">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path d="M6.6 6.6l10.8 10.8M17.4 6.6 6.6 17.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+        <p id="board-note" class="board-note">每局结束后，可在结算页填写 ID 上榜</p>
+        <div id="board-state" class="board-state" role="status" aria-live="polite"></div>
+        <ol id="board-list" class="board-list" aria-label="排行榜榜单" hidden></ol>
+        <form id="board-form" class="board-form" novalidate hidden>
+          <div class="board-run">
+            <span class="board-run-label">本局得分</span>
+            <strong id="board-run-score" class="board-run-score">0</strong>
+          </div>
+          <label class="board-label" for="board-id">你的 ID</label>
+          <div class="board-form-row">
+            <input id="board-id" class="board-input" name="id" type="text" inputmode="text" maxlength="16" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="1–16 个字符" aria-label="你的 ID">
+            <button id="board-submit" class="btn btn--primary board-submit" type="submit">上榜</button>
+          </div>
+          <p class="board-hint">只发送 ID 与本局分数 · 可不填，直接返回</p>
+          <p id="board-status" class="board-status" role="status" aria-live="polite"></p>
+        </form>
+        <div class="board-foot">
+          <button id="btn-board-back" class="btn btn--ghost" type="button">返回</button>
+          <button id="board-retry" class="btn btn--ghost" type="button" hidden>重试</button>
         </div>
       </div>
     </section>

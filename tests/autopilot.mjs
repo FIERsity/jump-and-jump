@@ -21,6 +21,10 @@ import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BASE = process.env.QA_URL || "http://127.0.0.1:4173";
+// Optional leaderboard API (anonymous MantleDB namespace). It is the ONLY
+// remote origin the app may touch, and only after the user opens the board or
+// submits a finished run; page load / gameplay remain fully offline.
+const ALLOWED_REMOTE = /^https:\/\/mantledb\.sh\//;
 const OUT = path.join(ROOT, "output/qa");
 const SHOTS = path.join(OUT, "screens");
 const STATES = path.join(OUT, "states");
@@ -112,6 +116,11 @@ function isBrowserClosedError(err) {
 }
 
 async function runScenario(name, fn) {
+  // Optional focused runs while iterating: QA_ONLY=leaderboard node tests/autopilot.mjs
+  // (comma-separated case-insensitive substrings). Unset for the full QA run.
+  if (process.env.QA_ONLY && !process.env.QA_ONLY.split(",").some((t) => name.toLowerCase().includes(t.trim().toLowerCase()))) {
+    return;
+  }
   const MAX_ATTEMPTS = 3;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     scenario(name);
@@ -152,10 +161,20 @@ async function runScenario(name, fn) {
       await restartBrowser();
       continue;
     }
-    const errs = current.tracks.flatMap((t) => t.errors);
+    const errsAll = current.tracks.flatMap((t) => t.errors);
+    // Scenarios that deliberately mock HTTP 503 responses (leaderboard network
+    // failure UI) will see Chromium's "Failed to load resource: 503" console
+    // entry for those requests; everything else still fails the run.
+    const errs = current.allowHttpErrors
+      ? errsAll.filter((e) => !(e.type === "console.error" && /Failed to load resource: the server responded with a status of 503/.test(e.text)))
+      : errsAll;
     const ext = current.tracks.flatMap((t) => t.external);
-    eq("no console errors / pageerrors during scenario", errs.length, 0);
-    eq("no external network requests during scenario (offline-friendly)", ext.length, 0);
+    eq("no unexpected console errors / pageerrors during scenario", errs.length, 0);
+    eq("no unexpected external network requests during scenario (offline-friendly; leaderboard API allowed)", ext.length, 0);
+    if (errsAll.length && current.allowHttpErrors) {
+      const expected503 = errsAll.filter((e) => e.type === "console.error" && /Failed to load resource: the server responded with a status of 503/.test(e.text)).length;
+      if (expected503) note(`expected browser 503 resource log${expected503 === 1 ? "" : "s"} from the mocked network-failure test: ${expected503}`);
+    }
     if (errs.length) current.errors = errs;
     await restartBrowser();
     return;
@@ -171,7 +190,7 @@ async function newPage(viewport, opts = {}) {
   current.contexts.push(ctx);
   if (opts.init) await ctx.addInitScript({ content: opts.init });
   const page = await ctx.newPage();
-  const track = { errors: [], external: [] };
+  const track = { errors: [], external: [], board: [] };
   current.tracks.push(track);
   page.on("console", (m) => {
     if (m.type() === "error") track.errors.push({ type: "console.error", text: m.text() });
@@ -179,7 +198,9 @@ async function newPage(viewport, opts = {}) {
   page.on("pageerror", (e) => track.errors.push({ type: "pageerror", text: String(e) }));
   page.on("request", (r) => {
     const u = r.url();
-    if (!/^(data:|blob:|about:)/.test(u) && !u.startsWith(BASE)) track.external.push(u);
+    if (/^(data:|blob:|about:)/.test(u) || u.startsWith(BASE)) return;
+    if (ALLOWED_REMOTE.test(u)) track.board.push(u);
+    else track.external.push(u);
   });
   await page.goto(BASE, { waitUntil: "domcontentloaded" });
   await page.waitForFunction(
@@ -278,11 +299,17 @@ async function dom(page) {
       gl = null;
     }
     const center = document.elementFromPoint(innerWidth / 2, innerHeight * 0.56);
+    const afterContent = (s) => {
+      const el = q(s);
+      if (!el) return null;
+      const c = getComputedStyle(el, "::after").content;
+      return c && c !== "none" ? c.replace(/^"|"$/g, "") : null;
+    };
     return {
       appMode: q("#app").dataset.mode,
-      overlays: { start: cls("#screen-start"), pause: cls("#screen-pause"), over: cls("#screen-over") },
-      aria: { start: aria("#screen-start"), pause: aria("#screen-pause"), over: aria("#screen-over") },
-      screens: { start: cssOf("#screen-start"), pause: cssOf("#screen-pause"), over: cssOf("#screen-over") },
+      overlays: { start: cls("#screen-start"), pause: cls("#screen-pause"), over: cls("#screen-over"), board: cls("#screen-board") },
+      aria: { start: aria("#screen-start"), pause: aria("#screen-pause"), over: aria("#screen-over"), board: aria("#screen-board") },
+      screens: { start: cssOf("#screen-start"), pause: cssOf("#screen-pause"), over: cssOf("#screen-over"), board: cssOf("#screen-board") },
       hud: cssOf("#hud"),
       hudAria: aria("#hud"),
       score: text("#score"),
@@ -313,6 +340,45 @@ async function dom(page) {
       startPointer: { screen: cssOf("#screen-start") ? cssOf("#screen-start").pointerEvents : null, btn: cssOf("#btn-start") ? cssOf("#btn-start").pointerEvents : null, title: cssOf("#start-title") ? cssOf("#start-title").pointerEvents : null },
       centerHit: center ? center.id || center.className || center.tagName : null,
       scoreFont: parseFloat(getComputedStyle(q("#score")).fontSize),
+      board: {
+        overlays: cls("#screen-board"),
+        aria: aria("#screen-board"),
+        title: text("#board-title"),
+        subtitle: text(".board-subtitle"),
+        noteHidden: hidden("#board-note"),
+        note: text("#board-note"),
+        stateText: text("#board-state"),
+        stateHidden: hidden("#board-state"),
+        stateTone: data("#board-state", "tone"),
+        listHidden: hidden("#board-list"),
+        rows: [...document.querySelectorAll("#board-list .board-row")].map((li) => ({
+          rank: li.querySelector(".board-rank")?.textContent || "",
+          name: li.querySelector(".board-name")?.textContent || "",
+          points: li.querySelector(".board-points")?.textContent || "",
+          own: li.dataset.own || "false",
+          nameHtml: li.querySelector(".board-name")?.innerHTML || "",
+          text: (li.innerText || "").replace(/\s+/g, " ").trim(),
+        })),
+        formHidden: hidden("#board-form"),
+        runScore: text("#board-run-score"),
+        inputValue: q("#board-id") ? q("#board-id").value : null,
+        inputDisabled: q("#board-id") ? q("#board-id").disabled : null,
+        inputInvalid: attr("#board-id", "aria-invalid"),
+        inputPlaceholder: attr("#board-id", "placeholder"),
+        submitText: text("#board-submit"),
+        submitDisabled: q("#board-submit") ? q("#board-submit").disabled : null,
+        status: text("#board-status"),
+        statusTone: data("#board-status", "tone"),
+        retryHidden: hidden("#board-retry"),
+        backHidden: hidden("#btn-board-back"),
+        startAria: attr("#btn-board-open", "aria-label"),
+        startLabel: data("#btn-board-open", "label"),
+        startAfter: afterContent("#btn-board-open"),
+        joinAria: attr("#btn-board-join", "aria-label"),
+        joinLabel: data("#btn-board-join", "label"),
+        joinAfter: afterContent("#btn-board-join"),
+        closeAria: attr("#btn-board-close", "aria-label"),
+      },
     };
   }, FORBIDDEN_SELECTORS);
 }
@@ -327,10 +393,22 @@ function expectedCopy(s) {
 /** Class / aria / text consistency + minimal-UI (removed v1 DOM/copy) checks. */
 function checkDom(label, s, d, opts = {}) {
   eq(`${label}: #app[data-mode] matches state.mode`, d.appMode, s.mode);
-  for (const k of ["start", "pause", "over"]) {
+  for (const k of ["start", "pause", "over", "board"]) {
     check(`${label}: overlay ${k} .is-open matches state.overlays.${k}`, d.overlays[k].includes("is-open") === s.overlays[k], { classes: d.overlays[k], state: s.overlays[k] });
     eq(`${label}: overlay ${k} aria-hidden`, d.aria[k], String(!s.overlays[k]));
   }
+  // Trophy entries are icon + CSS-generated visible label (so poster/gameover
+  // innerText stays the minimal set); accessible names carry the meaning.
+  const joinDone = !!s.board.submitted;
+  eq(`${label}: leaderboard entry accessible names + generated labels`, {
+    startAria: d.board.startAria, startLabel: d.board.startLabel, startAfter: d.board.startAfter,
+    joinAria: d.board.joinAria, joinLabel: d.board.joinLabel, joinAfter: d.board.joinAfter,
+  }, {
+    startAria: "排行榜", startLabel: "排行榜", startAfter: "排行榜",
+    joinAria: joinDone ? "已上榜，查看排行榜" : "加入排行榜",
+    joinLabel: joinDone ? "已上榜" : "上榜",
+    joinAfter: joinDone ? "已上榜" : "上榜",
+  });
   eq(`${label}: #score text equals state.score`, d.score, String(s.score));
   eq(`${label}: #start-best hidden equals (best === 0)`, d.startBest.hidden, s.best <= 0);
   eq(`${label}: #start-best-value equals state.best`, d.startBest.value, String(s.best));
@@ -387,6 +465,27 @@ const RECT_SELECTORS = [
   "#final-best",
   "#btn-retry",
   "#btn-home",
+  "#btn-board-open",
+  "#btn-board-join",
+  "#screen-board",
+  ".board-inner",
+  ".board-head",
+  "#board-title",
+  ".board-subtitle",
+  "#btn-board-close",
+  "#board-note",
+  "#board-state",
+  "#board-form",
+  ".board-run",
+  "#board-run-score",
+  ".board-label",
+  ".board-input",
+  "#board-submit",
+  ".board-hint",
+  "#board-status",
+  ".board-foot",
+  "#btn-board-back",
+  "#board-retry",
 ];
 
 const CONTRAST_SELECTORS = [
@@ -407,6 +506,21 @@ const CONTRAST_SELECTORS = [
   "#final-best",
   "#btn-retry",
   "#btn-home",
+  "#board-title",
+  ".board-subtitle",
+  "#board-note",
+  "#board-state",
+  ".board-rank",
+  ".board-name",
+  ".board-points",
+  ".board-run-label",
+  "#board-run-score",
+  ".board-label",
+  "#board-submit",
+  ".board-hint",
+  "#board-status",
+  "#btn-board-back",
+  "#board-retry",
 ];
 
 const CONTRAST = {
@@ -414,6 +528,7 @@ const CONTRAST = {
   idle: ["#score"],
   pause: ["#pause-title", "#pause-score", "#btn-resume", "#btn-restart", "#btn-home-pause"],
   gameover: ["#new-record", "#final-score", ".over-best-label", "#final-best", "#btn-retry", "#btn-home"],
+  board: ["#board-title", ".board-subtitle", "#board-note", "#board-state", ".board-rank", ".board-name", ".board-points", ".board-run-label", "#board-run-score", ".board-label", "#board-submit", ".board-hint", "#board-status", "#btn-board-back", "#board-retry"],
 };
 
 async function geometry(page) {
@@ -448,7 +563,7 @@ async function geometry(page) {
         const el = q(sel);
         return el ? { sh: el.scrollHeight, ch: el.clientHeight, sw: el.scrollWidth, cw: el.clientWidth } : null;
       };
-      out.screenScroll = { start: scrollInfo("#screen-start"), pause: scrollInfo("#screen-pause"), over: scrollInfo("#screen-over") };
+      out.screenScroll = { start: scrollInfo("#screen-start"), pause: scrollInfo("#screen-pause"), over: scrollInfo("#screen-over"), board: scrollInfo("#screen-board") };
       const effectivelyVisible = (el) => {
         let n = el;
         while (n && n.nodeType === 1) {
@@ -2695,6 +2810,551 @@ async function scenarioFallInteraction() {
   note("four-direction fall physics PASS: over-right/over-left topple forward along +aim and lie flat beyond the target; short-right/short-left topple backward along −aim — tight gaps lean on / land on the previous block top (tilt≈90°, footY≈topY+0.58), a roomy short lies flat between the blocks; all rest poses are collision-clear and fully framed");
 }
 
+/* ------------------------------------------------------------------ */
+/* Leaderboard test helpers                                           */
+/* ------------------------------------------------------------------ */
+
+async function waitBoardLoaded(page) {
+  await page.waitForFunction(
+    () => {
+      const s = JSON.parse(window.render_game_to_text());
+      return s.board.open && !s.board.loading && !s.board.submitting;
+    },
+    undefined,
+    { timeout: 9000 }
+  );
+  await waitOverlayShown(page, "#screen-board");
+  await sleep(page, 120);
+}
+
+async function waitBoardSubmit(page) {
+  await page.waitForFunction(
+    () => {
+      const s = JSON.parse(window.render_game_to_text());
+      return s.board.open && !s.board.submitting && (!!s.board.submitted || s.board.statusTone === "error");
+    },
+    undefined,
+    { timeout: 10000 }
+  );
+  await sleep(page, 140);
+}
+
+async function boardFit(page) {
+  return page.evaluate(() => {
+    const q = (s) => document.querySelector(s);
+    const R = (el) => {
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { l: +r.left.toFixed(1), t: +r.top.toFixed(1), r: +r.right.toFixed(1), b: +r.bottom.toFixed(1), w: +r.width.toFixed(1), h: +r.height.toFixed(1) };
+    };
+    const scr = q("#screen-board");
+    const list = q("#board-list");
+    const lr = list.getBoundingClientRect();
+    const rows = [...document.querySelectorAll("#board-list .board-row")];
+    return {
+      vw: innerWidth,
+      vh: innerHeight,
+      scr: { sh: scr.scrollHeight, ch: scr.clientHeight, sw: scr.scrollWidth, cw: scr.clientWidth },
+      inner: R(q(".board-inner")),
+      head: R(q(".board-head")),
+      title: R(q("#board-title")),
+      close: R(q("#btn-board-close")),
+      list: R(list),
+      listScroll: { sh: list.scrollHeight, ch: list.clientHeight },
+      rowCount: rows.length,
+      visibleRows: rows.filter((li) => {
+        const r = li.getBoundingClientRect();
+        return r.top >= lr.top - 1 && r.bottom <= lr.bottom + 1;
+      }).length,
+      form: R(q("#board-form")),
+      note: R(q("#board-note")),
+      state: R(q("#board-state")),
+      input: R(q("#board-id")),
+      submit: R(q("#board-submit")),
+      foot: R(q(".board-foot")),
+      back: R(q("#btn-board-back")),
+      retry: R(q("#board-retry")),
+    };
+  });
+}
+
+// Complete the current run: play N perfect jumps, then overcharge to fall/gameover.
+async function playJumpsAndMiss(page, pt, jumps) {
+  for (let i = 0; i < jumps; i++) {
+    const s = await state(page);
+    await pointerJump(page, pt, chooseHold(s, true), 900);
+    await adv(page, 140);
+  }
+  await page.mouse.move(pt.x, pt.y);
+  await page.mouse.down();
+  await adv(page, 1060);
+  await page.mouse.up();
+  await adv(page, 1700);
+  await sleep(page, 650);
+  await waitOverlayShown(page, "#screen-over");
+}
+
+/* ================================================================== */
+/* Scenario 8d — leaderboard: optional ID submit after a run, ranking,
+/* keep-best-per-ID, lost-update retry, validation, keyboard isolation
+/* ================================================================== */
+
+async function scenarioLeaderboard() {
+  const vp = { width: 390, height: 844 };
+  const pt = POINT(vp);
+  const { ctx, page, track } = await newPage(vp);
+  const seed = [
+    { id: "B", score: 50, ts: 2 },
+    { id: "C", score: 30, ts: 3 },
+    { id: "A", score: 4, ts: 1 },
+    { id: "<i>坏</i>", score: 1, ts: 4 },
+  ];
+  const server = { entries: seed.map((e) => ({ ...e })), gets: 0, posts: 0, accepted: 0, failGet: 0, failPost: 0, delayGet: 0, delayPost: 0, loseNextPost: false };
+  const cors = {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET,POST,OPTIONS",
+    "access-control-allow-headers": "content-type",
+    "content-type": "application/json",
+  };
+  const reqLog = [];
+  await page.route("https://mantledb.sh/**", async (route) => {
+    const req = route.request();
+    const method = req.method();
+    reqLog.push(method + " " + req.url().replace(/\?.*$/, ""));
+    if (method === "OPTIONS") return route.fulfill({ status: 204, headers: cors });
+    if (method === "GET") {
+      server.gets++;
+      const delay = server.delayGet;
+      if (delay) { server.delayGet = 0; await sleep(page, delay); }
+      if (server.failGet > 0) {
+        server.failGet--;
+        return route.fulfill({ status: 503, headers: cors, body: JSON.stringify({ error: "down" }) });
+      }
+      return route.fulfill({ status: 200, headers: cors, body: JSON.stringify({ v: 1, entries: server.entries }) });
+    }
+    if (method === "POST") {
+      server.posts++;
+      const delay = server.delayPost;
+      if (delay) { server.delayPost = 0; await sleep(page, delay); }
+      if (server.failPost > 0) {
+        server.failPost--;
+        return route.fulfill({ status: 503, headers: cors, body: JSON.stringify({ error: "down" }) });
+      }
+      let body = {};
+      try { body = JSON.parse(req.postData() || "{}"); } catch { body = {}; }
+      if (server.loseNextPost) {
+        server.loseNextPost = false; // simulate a concurrent write overwriting our first POST
+        return route.fulfill({ status: 200, headers: cors, body: JSON.stringify({ success: true, ignored: true }) });
+      }
+      server.entries = Array.isArray(body.entries) ? body.entries : [];
+      server.accepted++;
+      return route.fulfill({ status: 200, headers: cors, body: JSON.stringify({ success: true }) });
+    }
+    return route.fulfill({ status: 405, headers: cors, body: "{}" });
+  });
+
+  /* ---------- 1. Menu: entry, board open/loading/empty-ish list, close paths ---------- */
+  let s = await state(page);
+  let d = await dom(page);
+  let g = await geometry(page);
+  eq("leaderboard: page load makes zero leaderboard API requests", track.board.length, 0);
+  eq("leaderboard: menu copy stays the minimal poster set", d.innerText, "跳一跳 JUMP · JUMP 开始");
+  await checkDom("leaderboard menu", s, d);
+  const bo = g["#btn-board-open"];
+  check("leaderboard: menu trophy entry is a 44px+ tap target inside the viewport", bo && bo.w >= 44 && bo.h >= 44 && bo.l >= 0 && bo.t >= 0 && bo.r <= vp.width && bo.b <= vp.height, bo);
+  check("leaderboard: menu trophy entry doesn't overlap title / CTA / best", bo && !rectOverlap(bo, g["#start-title"]) && !rectOverlap(bo, g["#btn-start"]) && !rectOverlap(bo, g["#start-best"]), { bo, title: g["#start-title"], cta: g["#btn-start"], best: g["#start-best"] });
+  await shot(page, "leaderboard-menu-entry.png", 60);
+  server.delayGet = 180;
+  await page.click("#btn-board-open");
+  await sleep(page, 35);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard menu: board overlay opens above the poster (mode unchanged)", { mode: s.mode, start: s.overlays.start, board: s.overlays.board, source: s.board.source }, { mode: "menu", start: true, board: true, source: "menu" });
+  check("leaderboard menu: loading state shown before data arrives", s.board.loading === true && s.board.stateText === "正在读取排行榜…" && d.board.stateText === "正在读取排行榜…" && d.board.listHidden === true && d.board.retryHidden === true, { loading: s.board.loading, stateText: s.board.stateText, listHidden: d.board.listHidden });
+  check("leaderboard menu: read-only from menu (no submit form; note shown), focus on close", d.board.formHidden === true && d.board.noteHidden === false && d.active === "btn-board-close", { formHidden: d.board.formHidden, noteHidden: d.board.noteHidden, active: d.active });
+  await waitBoardLoaded(page);
+  s = await state(page);
+  d = await dom(page);
+  g = await geometry(page);
+  eq("leaderboard menu: rows sorted descending — B 50, C 30, A 4, <i>坏</i> 1", d.board.rows.map((r) => `${r.name}:${r.points}`), ["B:50", "C:30", "A:4", "<i>坏</i>:1"]);
+  eq("leaderboard menu: no row highlighted before submitting", d.board.rows.map((r) => r.own), ["false", "false", "false", "false"]);
+  check("leaderboard menu: hostile server ID is literal text (escaped, no injected <i> element)", d.board.rows[3].nameHtml === "&lt;i&gt;坏&lt;/i&gt;" && (await page.locator("#board-list i").count()) === 0, { nameHtml: d.board.rows[3].nameHtml });
+  check("leaderboard menu: list visible; state/retry hidden; title + subtitle present", d.board.listHidden === false && d.board.stateHidden === true && d.board.retryHidden === true && d.board.title === "排行榜" && d.board.subtitle === "分数越高 · 排名越前", { title: d.board.title, subtitle: d.board.subtitle });
+  check("leaderboard menu: board overlay fits without page/overlay scroll", g.screenScroll.board.sh <= g.screenScroll.board.ch + 1 && g.screenScroll.board.sw <= g.screenScroll.board.cw + 1, g.screenScroll.board);
+  check("leaderboard menu: no clipped board text/buttons", g.clipped.filter((c) => String(c.sel).includes("board")).length === 0, g.clipped);
+  await checkDom("leaderboard menu open", s, d, { copy: false });
+  await shot(page, "leaderboard-menu.png", 80);
+  const cBoardMenu = await contrastShot(ctx, page, "leaderboard", "board-menu", "leaderboard-menu.png", CONTRAST.board, g);
+  check("leaderboard menu: board contrast measured (>=6 visible rows)", cBoardMenu.length >= 6, { rows: cBoardMenu.length });
+  await page.keyboard.press("Escape");
+  await waitOverlayClosed(page, "#screen-board");
+  await sleep(page, 100);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard menu: Escape closes board and returns to the poster (focus on trophy)", { board: s.overlays.board, start: s.overlays.start, mode: s.mode, active: d.active, txt: d.innerText }, { board: false, start: true, mode: "menu", active: "btn-board-open", txt: "跳一跳 JUMP · JUMP 开始" });
+  await checkDom("leaderboard menu after Escape", s, d);
+  await page.click("#btn-board-open");
+  await waitBoardLoaded(page);
+  await page.mouse.click(6, 6);
+  await waitOverlayClosed(page, "#screen-board");
+  await sleep(page, 100);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard menu: clicking the veil backdrop closes the board", { board: s.overlays.board, start: s.overlays.start, active: d.active }, { board: false, start: true, active: "btn-board-open" });
+  const reqsAfterMenu = track.board.length;
+
+  /* ---------- 2. Gameover: optional join, validation, submit, rank, own highlight ---------- */
+  await startRun(page);
+  await playJumpsAndMiss(page, pt, 2);
+  s = await state(page);
+  d = await dom(page);
+  g = await geometry(page);
+  eq("leaderboard gameover: score 6, minimal copy unchanged", { mode: s.mode, score: s.score, newRecord: s.newRecord, txt: d.innerText }, { mode: "gameover", score: 6, newRecord: true, txt: "新纪录 6 最佳 6 再来一局 返回首页" });
+  await checkDom("leaderboard gameover", s, d);
+  const joinRect = g["#btn-board-join"];
+  check("leaderboard gameover: join trophy is a 44px+ tap target, in viewport, clear of score/actions", joinRect && joinRect.w >= 44 && joinRect.h >= 44 && joinRect.l >= 0 && joinRect.t >= 0 && joinRect.r <= vp.width && joinRect.b <= vp.height && !rectOverlap(joinRect, g[".over-inner"]) && !rectOverlap(joinRect, g["#btn-retry"]) && !rectOverlap(joinRect, g["#btn-home"]), { join: joinRect, inner: g[".over-inner"], retry: g["#btn-retry"], home: g["#btn-home"] });
+  eq("leaderboard gameover: no additional leaderboard request from playing/ending a run", track.board.length, reqsAfterMenu);
+  await shot(page, "leaderboard-gameover.png", 60);
+  server.delayGet = 160;
+  await page.click("#btn-board-join");
+  await sleep(page, 35);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard gameover: join opens board with form above gameover; HUD hidden; score 6", { mode: s.mode, over: s.overlays.over, board: s.overlays.board, source: s.board.source, form: s.board.formVisible, hud: d.hudAria }, { mode: "gameover", over: true, board: true, source: "gameover", form: true, hud: "true" });
+  check("leaderboard gameover: loading state, note hidden, run score 6, empty ID, input focused", s.board.loading === true && d.board.stateText === "正在读取排行榜…" && d.board.noteHidden === true && d.board.formHidden === false && d.board.runScore === "6" && d.board.inputValue === "" && d.active === "board-id", { loading: s.board.loading, runScore: d.board.runScore, input: d.board.inputValue, active: d.active });
+  await waitBoardLoaded(page);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard gameover: loaded rows keep the board order; form stays visible", { rows: d.board.rows.map((r) => `${r.name}:${r.points}`), formHidden: d.board.formHidden, stateHidden: d.board.stateHidden }, { rows: ["B:50", "C:30", "A:4", "<i>坏</i>:1"], formHidden: false, stateHidden: true });
+
+  // Validation — no POST may happen for any invalid ID.
+  const expectInvalid = async (label, message) => {
+    await page.click("#board-submit");
+    await sleep(page, 140);
+    const ss = await state(page);
+    const dd = await dom(page);
+    eq(`leaderboard validation (${label}): inline error, no request, board stays open`, { status: ss.board.status, tone: ss.board.statusTone, posts: server.posts, board: ss.overlays.board, invalid: dd.board.inputInvalid }, { status: message, tone: "error", posts: 0, board: true, invalid: "true" });
+  };
+  await expectInvalid("empty", "请先填写 ID");
+  await page.fill("#board-id", "   ");
+  await expectInvalid("spaces", "请先填写 ID");
+  await page.evaluate(() => { const el = document.querySelector("#board-id"); el.value = "12345678901234567"; el.dispatchEvent(new Event("input", { bubbles: true })); });
+  await expectInvalid("17 chars", "ID 最多 16 个字符");
+  await page.fill("#board-id", "<b>x</b>");
+  await expectInvalid("html chars", "ID 只能包含文字、数字、空格和 _ - . ·");
+  check("leaderboard validation: max ID length enforced by input too", d.board.inputPlaceholder === "1–16 个字符" && (await page.evaluate(() => document.querySelector("#board-id").maxLength)) === 16, { placeholder: d.board.inputPlaceholder });
+
+  // Valid submit with a delayed POST so the "submitting" state is observable.
+  await page.fill("#board-id", "  小跳_01  ");
+  server.delayPost = 220;
+  await page.click("#board-submit");
+  await sleep(page, 45);
+  s = await state(page);
+  d = await dom(page);
+  check("leaderboard submit: shows in-flight state (正在上榜…, button disabled, 上榜中…)", s.board.submitting === true && s.board.status === "正在上榜…" && d.board.submitDisabled === true && d.board.submitText === "上榜中…" && d.board.inputDisabled === true, { submitting: s.board.submitting, status: s.board.status, button: d.board.submitText, disabled: d.board.submitDisabled });
+  await waitBoardSubmit(page);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard submit: success — trimmed ID, score 6, rank 3, server updated (A untouched at 4)", { submitted: s.board.submitted, posts: server.posts, accepted: server.accepted, serverA: server.entries.find((e) => e.id === "A"), a: s.board.entries.find((e) => e.id === "A") }, { submitted: { id: "小跳_01", score: 6, runScore: 6, rank: 3 }, posts: 1, accepted: 1, serverA: { id: "A", score: 4, ts: 1 }, a: { id: "A", score: 4 } });
+  eq("leaderboard submit: board entries sorted with own row inserted", s.board.entries.map((e) => `${e.id}:${e.score}`), ["B:50", "C:30", "小跳_01:6", "A:4", "<i>坏</i>:1"]);
+  check("leaderboard submit: success copy + own-row highlight + locked controls", d.board.status === "已上榜 · 第 3 名" && d.board.statusTone === "ok" && d.board.rows.filter((r) => r.own === "true").length === 1 && d.board.rows[2].own === "true" && d.board.rows[2].name === "小跳_01" && d.board.inputValue === "小跳_01" && d.board.inputDisabled === true && d.board.submitDisabled === true && d.board.submitText === "已上榜", { status: d.board.status, rows: d.board.rows, input: d.board.inputValue, disabled: d.board.inputDisabled });
+  eq("leaderboard submit: gameover trophy flips to 已上榜 + accessible name for reopening", { label: s.board.joinLabel, aria: s.board.joinAria, dLabel: d.board.joinLabel, dAfter: d.board.joinAfter }, { label: "已上榜", aria: "已上榜，查看排行榜", dLabel: "已上榜", dAfter: "已上榜" });
+  eq("leaderboard submit: last ID stored locally for the next run", await page.evaluate(() => localStorage.getItem("jumpjump.playerId.v1")), "小跳_01");
+  check("leaderboard submit: focus moved to close button; board fits viewport", d.active === "btn-board-close" && (await boardFit(page)).scr.sh <= (await boardFit(page)).scr.ch + 1, { active: d.active });
+  await checkDom("leaderboard submitted open", s, d, { copy: false });
+  await shot(page, "leaderboard-submitted.png", 80);
+  saveState("leaderboard-submitted.json", { state: s, dom: d, serverEntries: server.entries });
+
+  await page.click("#btn-board-close");
+  await waitOverlayClosed(page, "#screen-board");
+  await sleep(page, 100);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard: closing board returns to gameover with minimal copy + 已上榜 trophy; focus restored", { mode: s.mode, over: s.overlays.over, board: s.overlays.board, active: d.active, txt: d.innerText, join: d.board.joinLabel }, { mode: "gameover", over: true, board: false, active: "btn-board-join", txt: "新纪录 6 最佳 6 再来一局 返回首页", join: "已上榜" });
+  await checkDom("leaderboard gameover after submit", s, d);
+
+  // Reopen after submit: locked success state, highlight, no extra POST.
+  const postsBeforeReopen = server.posts;
+  await page.click("#btn-board-join");
+  await waitBoardLoaded(page);
+  s = await state(page);
+  d = await dom(page);
+  check("leaderboard reopen: shows locked 已上榜 state, rank 3, own highlight, same ID", { submitted: s.board.submitted, value: d.board.inputValue, inputDisabled: d.board.inputDisabled, submitDisabled: d.board.submitDisabled, submitText: d.board.submitText, status: d.board.status, own: d.board.rows.filter((r) => r.own === "true").map((r) => r.name) }, { submitted: { id: "小跳_01", score: 6, runScore: 6, rank: 3 }, value: "小跳_01", inputDisabled: true, submitDisabled: true, submitText: "已上榜", status: "已上榜 · 第 3 名", own: ["小跳_01"] });
+  eq("leaderboard reopen: no extra POST for an already submitted run", server.posts, postsBeforeReopen);
+  await page.click("#btn-board-back");
+  await waitOverlayClosed(page, "#screen-board");
+  await sleep(page, 100);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard: 返回 button closes board and restores focus to the trophy", { board: s.overlays.board, active: d.active, mode: s.mode }, { board: false, active: "btn-board-join", mode: "gameover" });
+
+  /* ---------- 3. Retry → new run clears submission; same ID lower score keeps best; keyboard isolation + Enter submit ---------- */
+  await retryRun(page);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard retry: new run clears submission + trophy returns to 上榜", { mode: s.mode, submitted: s.board.submitted, join: s.board.joinLabel, aria: s.board.joinAria }, { mode: "idle", submitted: null, join: "上榜", aria: "加入排行榜" });
+  await playJumpsAndMiss(page, pt, 1); // one perfect jump → score 2
+  s = await state(page);
+  eq("leaderboard second run: gameover score 2", { mode: s.mode, score: s.score }, { mode: "gameover", score: 2 });
+  await page.click("#btn-board-join");
+  await waitBoardLoaded(page);
+  s = await state(page);
+  d = await dom(page);
+  check("leaderboard second run: last ID prefilled, input enabled + focused, no submitted state", d.board.inputValue === "小跳_01" && d.board.inputDisabled === false && d.active === "board-id" && s.board.submitted === null, { value: d.board.inputValue, active: d.active, submitted: s.board.submitted });
+  await page.fill("#board-id", "");
+  await page.keyboard.type("rpmf ");
+  s = await state(page);
+  d = await dom(page);
+  check("leaderboard keyboard: typing r/p/m/f/space in the ID field does not retry, pause, mute, fullscreen or charge", { mode: s.mode, open: s.board.open, value: s.board.inputValue, muted: s.muted, posts: server.posts }, { mode: "gameover", open: true, value: "rpmf ", muted: false, posts: 1 });
+  await page.fill("#board-id", "小跳_01");
+  await page.keyboard.press("Enter");
+  await waitBoardSubmit(page);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard second submit (Enter key): lower run score 2 keeps best 6 for same ID; rank 3; only one accepted update", { submitted: s.board.submitted, posts: server.posts, accepted: server.accepted, server: server.entries.find((e) => e.id === "小跳_01") }, { submitted: { id: "小跳_01", score: 6, runScore: 2, rank: 3 }, posts: 2, accepted: 2, server: { id: "小跳_01", score: 6, ts: server.entries.find((e) => e.id === "小跳_01").ts } });
+  check("leaderboard keep-best: status explains the retained best; server entry stays 6", d.board.status.includes("已上榜 · 第 3 名") && d.board.status.includes("保留该 ID 最佳 6 分") && server.entries.find((e) => e.id === "小跳_01").score === 6, { status: d.board.status, server: server.entries.find((e) => e.id === "小跳_01") });
+  await shot(page, "leaderboard-best-kept.png", 80);
+  await page.click("#btn-board-close");
+  await waitOverlayClosed(page, "#screen-board");
+  await sleep(page, 100);
+  await checkDom("leaderboard gameover second run", await state(page), await dom(page));
+
+  /* ---------- 4. Lost-update race: verify + re-read + merge + retry ---------- */
+  await retryRun(page);
+  await playJumpsAndMiss(page, pt, 2); // score 6
+  await page.click("#btn-board-join");
+  await waitBoardLoaded(page);
+  await page.fill("#board-id", "新玩家");
+  const postsBeforeRace = server.posts;
+  server.loseNextPost = true;
+  await page.click("#board-submit");
+  await waitBoardSubmit(page);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard race: first write silently lost → verify misses own ID → re-read + merge + retry (2 POSTs)", server.posts - postsBeforeRace, 2);
+  eq("leaderboard race: final submitted state + rank 4 with both old and new entries surviving", { submitted: s.board.submitted, entries: s.board.entries.map((e) => `${e.id}:${e.score}`) }, { submitted: { id: "新玩家", score: 6, runScore: 6, rank: 4 }, entries: ["B:50", "C:30", "小跳_01:6", "新玩家:6", "A:4", "<i>坏</i>:1"] });
+  check("leaderboard race: own row highlighted, old 小跳_01 kept, status ok", d.board.rows.filter((r) => r.own === "true").map((r) => r.name).join(",") === "新玩家" && d.board.rows.some((r) => r.name === "小跳_01" && r.points === "6") && d.board.status === "已上榜 · 第 4 名", { rows: d.board.rows.map((r) => `${r.name}:${r.points}${r.own === "true" ? "*" : ""}`), status: d.board.status });
+  await shot(page, "leaderboard-race.png", 80);
+  await page.keyboard.press("Escape");
+  await waitOverlayClosed(page, "#screen-board");
+  await sleep(page, 100);
+
+  check("leaderboard: only MantleDB API requests happened (no unexpected external requests)", track.external.length === 0 && track.board.length > 0, { external: track.external, boardRequests: track.board.length });
+  const methods = reqLog.filter((x) => !x.startsWith("OPTIONS")).map((x) => x.split(" ")[0]);
+  check("leaderboard: request log shows GET/POST only to the single board endpoint", methods.every((m) => m === "GET" || m === "POST") && reqLog.filter((x) => !x.startsWith("OPTIONS")).every((x) => x.endsWith("/leaderboard")), { sample: reqLog.slice(0, 12), total: reqLog.length });
+  note(`leaderboard: ${server.gets} GETs, ${server.posts} POST attempts (${server.accepted} accepted), ${server.entries.length} entries at end; validation errors never POSTed; lost-update retry accepted on attempt 2`);
+  await page.context().close();
+}
+
+/* ================================================================== */
+/* Scenario 8e — leaderboard network failure / retry, empty state, error UI
+/* ================================================================== */
+
+async function scenarioLeaderboardNetwork() {
+  current.allowHttpErrors = true; // mocked 503 responses: Chromium logs "Failed to load resource: 503"
+  const vp = { width: 390, height: 844 };
+  const pt = POINT(vp);
+  const { ctx, page, track } = await newPage(vp);
+  const server = { entries: [], gets: 0, posts: 0, failGet: 0, failPost: 0, delayGet: 0 };
+  const cors = {
+    "access-control-allow-origin": "*",
+    "access-control-allow-methods": "GET,POST,OPTIONS",
+    "access-control-allow-headers": "content-type",
+    "content-type": "application/json",
+  };
+  await page.route("https://mantledb.sh/**", async (route) => {
+    const req = route.request();
+    const method = req.method();
+    if (method === "OPTIONS") return route.fulfill({ status: 204, headers: cors });
+    if (method === "GET") {
+      server.gets++;
+      const delay = server.delayGet;
+      if (delay) { server.delayGet = 0; await sleep(page, delay); }
+      if (server.failGet > 0) {
+        server.failGet--;
+        return route.fulfill({ status: 503, headers: cors, body: JSON.stringify({ error: "down" }) });
+      }
+      return route.fulfill({ status: 200, headers: cors, body: JSON.stringify({ v: 1, entries: server.entries }) });
+    }
+    if (method === "POST") {
+      server.posts++;
+      if (server.failPost > 0) {
+        server.failPost--;
+        return route.fulfill({ status: 503, headers: cors, body: JSON.stringify({ error: "down" }) });
+      }
+      let body = {};
+      try { body = JSON.parse(req.postData() || "{}"); } catch { body = {}; }
+      server.entries = Array.isArray(body.entries) ? body.entries : [];
+      return route.fulfill({ status: 200, headers: cors, body: JSON.stringify({ success: true }) });
+    }
+    return route.fulfill({ status: 405, headers: cors, body: "{}" });
+  });
+
+  /* 1. Menu board: load error → retry → empty state */
+  server.failGet = 1;
+  server.delayGet = 180;
+  await page.click("#btn-board-open");
+  await page.waitForFunction(
+    () => {
+      const s = JSON.parse(window.render_game_to_text());
+      return s.board.open && !s.board.loading;
+    },
+    undefined,
+    { timeout: 8000 }
+  );
+  await sleep(page, 120);
+  let s = await state(page);
+  let d = await dom(page);
+  eq("leaderboard network: list load failure shows error state + retry button", { error: s.board.error, stateText: d.board.stateText, listHidden: d.board.listHidden, retryHidden: d.board.retryHidden, formHidden: d.board.formHidden, board: s.overlays.board }, { error: "connect", stateText: "排行榜暂时连不上，请稍后再试。", listHidden: true, retryHidden: false, formHidden: true, board: true });
+  await shot(page, "leaderboard-error.png", 80);
+  await page.click("#board-retry");
+  await waitBoardLoaded(page);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard network: retry succeeds → empty state, retry hidden, list hidden", { error: s.board.error, stateText: d.board.stateText, listHidden: d.board.listHidden, retryHidden: d.board.retryHidden, total: s.board.total, board: s.overlays.board }, { error: null, stateText: "还没有人上榜。", listHidden: true, retryHidden: true, total: 0, board: true });
+  check("leaderboard network: empty state explains how to join (visible note) and has no rows", d.board.noteHidden === false && d.board.rows.length === 0 && d.board.note === "每局结束后，可在结算页填写 ID 上榜", { note: d.board.note, rows: d.board.rows.length });
+  await page.click("#btn-board-back");
+  await waitOverlayClosed(page, "#screen-board");
+  await sleep(page, 100);
+
+  /* 2. Gameover board: submit network failure → error + re-enabled → second attempt succeeds */
+  await startRun(page);
+  await playJumpsAndMiss(page, pt, 1); // score 2
+  await page.click("#btn-board-join");
+  await waitBoardLoaded(page);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard network: empty board on join screen (no rows, empty state)", { total: s.board.total, stateText: d.board.stateText, listHidden: d.board.listHidden, formHidden: d.board.formHidden }, { total: 0, stateText: "还没有人上榜。", listHidden: true, formHidden: false });
+  await page.fill("#board-id", "网络测试");
+  const postsBefore = server.posts;
+  server.failPost = 9; // keep POST failing so the client exhausts its quick network retries and surfaces an error
+  await page.click("#board-submit");
+  await page.waitForFunction(
+    () => {
+      const s = JSON.parse(window.render_game_to_text());
+      return s.board.open && !s.board.submitting && s.board.statusTone === "error";
+    },
+    undefined,
+    { timeout: 9000 }
+  );
+  await sleep(page, 150);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard network: failed submit surfaces inline error, re-enables button, keeps ID and board open", { status: s.board.status, tone: s.board.statusTone, submitted: s.board.submitted, submitDisabled: d.board.submitDisabled, inputDisabled: d.board.inputDisabled, value: d.board.inputValue, board: s.overlays.board }, { status: "上榜失败，请检查网络后再试", tone: "error", submitted: null, submitDisabled: false, inputDisabled: false, value: "网络测试", board: true });
+  check("leaderboard network: failed submit made two POST attempts (quick network retry) and wrote nothing", server.posts - postsBefore === 2 && server.entries.length === 0, { attempts: server.posts - postsBefore, entries: server.entries.length });
+  await shot(page, "leaderboard-submit-error.png", 80);
+  server.failPost = 0;
+  await page.click("#board-submit");
+  await waitBoardSubmit(page);
+  s = await state(page);
+  d = await dom(page);
+  eq("leaderboard network: retry after recovery succeeds — rank 1, score 2, entry stored", { submitted: s.board.submitted, rows: s.board.entries.map((e) => `${e.id}:${e.score}`), server: server.entries.map((e) => `${e.id}:${e.score}`), status: d.board.status }, { submitted: { id: "网络测试", score: 2, runScore: 2, rank: 1 }, rows: ["网络测试:2"], server: ["网络测试:2"], status: "已上榜 · 第 1 名" });
+  check("leaderboard network: successful retry highlights own row and locks form", d.board.rows.length === 1 && d.board.rows[0].own === "true" && d.board.inputDisabled === true && d.board.submitDisabled === true && d.board.submitText === "已上榜", { rows: d.board.rows, inputDisabled: d.board.inputDisabled, submit: d.board.submitText });
+  await page.click("#btn-board-close");
+  await waitOverlayClosed(page, "#screen-board");
+  await sleep(page, 100);
+  await checkDom("leaderboard network gameover after success", await state(page), await dom(page));
+  check("leaderboard network: only MantleDB API requests; external list empty", track.external.length === 0 && track.board.length > 0, { external: track.external, board: track.board.length });
+  note(`leaderboard-network: ${server.gets} GETs, ${server.posts} POST attempts; first list GET failed then retry loaded empty; first submit exhausted 2 POST attempts and surfaced error; retry succeeded`);
+  await page.context().close();
+}
+
+/* ================================================================== */
+/* Scenario 8f — leaderboard overlay + entry layout across 4 viewports
+/* ================================================================== */
+
+async function scenarioLeaderboardLayouts() {
+  const viewports = [
+    { name: "lb-mobile-390x844", vp: { width: 390, height: 844 } },
+    { name: "lb-desktop-1440x900", vp: { width: 1440, height: 900 } },
+    { name: "lb-landscape-844x390", vp: { width: 844, height: 390 } },
+    { name: "lb-small-320x568", vp: { width: 320, height: 568 } },
+  ];
+  const entries = [
+    { id: "跳跳大王", score: 128, ts: 1 },
+    { id: "Fierushio", score: 96, ts: 2 },
+    { id: "纸上的风", score: 64, ts: 3 },
+    { id: "long_id_1234567", score: 42, ts: 4 },
+    { id: "阿橘", score: 28, ts: 5 },
+    { id: "wooden_bird", score: 17, ts: 6 },
+    { id: "沉默的棋子", score: 9, ts: 7 },
+  ];
+  for (const { name, vp } of viewports) {
+    const W = vp.width;
+    const H = vp.height;
+    const pt = POINT(vp);
+    const { ctx, page, track } = await newPage(vp);
+    await page.route("https://mantledb.sh/**", async (route) => {
+      const req = route.request();
+      const cors = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET,POST,OPTIONS", "access-control-allow-headers": "content-type", "content-type": "application/json" };
+      if (req.method() === "OPTIONS") return route.fulfill({ status: 204, headers: cors });
+      if (req.method() === "GET") return route.fulfill({ status: 200, headers: cors, body: JSON.stringify({ v: 1, entries }) });
+      return route.fulfill({ status: 200, headers: cors, body: JSON.stringify({ success: true }) });
+    });
+    let s = await state(page);
+    let d = await dom(page);
+    let g = await geometry(page);
+    eq(`${name}: menu copy unchanged by leaderboard entries`, d.innerText, "跳一跳 JUMP · JUMP 开始");
+    await checkDom(`${name} menu`, s, d);
+    const bo = g["#btn-board-open"];
+    check(`${name}: menu trophy entry is 44px+, inside viewport, clear of title/CTA/best`, bo && bo.w >= 44 && bo.h >= 44 && bo.l >= 0 && bo.t >= 0 && bo.r <= W + 0.5 && bo.b <= H + 0.5 && !rectOverlap(bo, g["#start-title"]) && !rectOverlap(bo, g["#btn-start"]) && !rectOverlap(bo, g["#start-best"]), { bo, title: g["#start-title"], cta: g["#btn-start"], best: g["#start-best"] });
+    eq(`${name}: no leaderboard request on load`, track.board.length, 0);
+    await shot(page, `${name}-menu.png`, 60);
+    await page.click("#btn-board-open");
+    await waitBoardLoaded(page);
+    s = await state(page);
+    d = await dom(page);
+    g = await geometry(page);
+    let f = await boardFit(page);
+    await shot(page, `${name}-board-menu.png`, 80);
+    check(`${name}: board (menu) fits viewport without overlay scroll`, f.scr.sh <= f.scr.ch + 1 && f.scr.sw <= f.scr.cw + 1 && f.inner.l >= 0 && f.inner.r <= W + 0.5 && f.inner.t >= 0 && f.inner.b <= H + 0.5, { scr: f.scr, inner: f.inner });
+    check(`${name}: board (menu) shows list, hides form/state/retry, note visible`, d.board.listHidden === false && d.board.formHidden === true && d.board.stateHidden === true && d.board.retryHidden === true && d.board.noteHidden === false, { list: d.board.listHidden, form: d.board.formHidden, state: d.board.stateHidden, note: d.board.noteHidden });
+    check(`${name}: board (menu) rows sorted + at least 2 fully visible; title/close/back inside viewport`, d.board.rows.map((r) => r.points).join(",") === "128,96,64,42,28,17,9" && f.visibleRows >= 2 && f.title.t >= 0 && f.title.l >= 0 && f.close.r <= W + 0.5 && f.back && f.back.b <= H + 0.5 && f.back.h >= 44, { rows: d.board.rows.map((r) => `${r.name}:${r.points}`), visible: f.visibleRows, title: f.title, close: f.close, back: f.back });
+    check(`${name}: board (menu) title/close and list/footer don't overlap; title & subtitle & close all >= 44 tap for close`, !rectOverlap(f.title, f.close) && !rectOverlap(f.list, f.foot) && f.close.w >= 44 && f.close.h >= 44, { title: f.title, close: f.close, list: f.list, foot: f.foot });
+    check(`${name}: board (menu) no clipped board text`, g.clipped.filter((c) => String(c.sel).includes("board")).length === 0, g.clipped);
+    const cBoard = await contrastShot(ctx, page, name, "leaderboard-menu", `${name}-board-menu.png`, CONTRAST.board, g);
+    for (const r of cBoard) if (!r.passesAA) note(`contrast<AA ${name}/leaderboard-menu/${r.name}: ${r.ratio}:1 (AA ${r.aaThreshold}, ${r.px || r.fontPx}px/${r.weight}) "${r.text}"`);
+    await page.click("#btn-board-close");
+    await waitOverlayClosed(page, "#screen-board");
+    await sleep(page, 100);
+
+    /* gameover + board join form layout */
+    await startRun(page);
+    await playJumpsAndMiss(page, pt, 0);
+    s = await state(page);
+    d = await dom(page);
+    g = await geometry(page);
+    eq(`${name}: gameover copy remains the minimal set`, d.innerText, "0 最佳 0 再来一局 返回首页");
+    await checkDom(`${name} gameover`, s, d);
+    const jb = g["#btn-board-join"];
+    check(`${name}: gameover join trophy is 44px+, inside viewport, clear of overlay/actions`, jb && jb.w >= 44 && jb.h >= 44 && jb.l >= 0 && jb.t >= 0 && jb.r <= W + 0.5 && jb.b <= H + 0.5 && !rectOverlap(jb, g[".over-inner"]) && !rectOverlap(jb, g["#btn-retry"]) && !rectOverlap(jb, g["#btn-home"]), { join: jb, inner: g[".over-inner"] });
+    await shot(page, `${name}-gameover.png`, 60);
+    await page.click("#btn-board-join");
+    await waitBoardLoaded(page);
+    s = await state(page);
+    d = await dom(page);
+    g = await geometry(page);
+    f = await boardFit(page);
+    await shot(page, `${name}-board-gameover.png`, 80);
+    check(`${name}: board (gameover form) fits viewport without overlay scroll`, f.scr.sh <= f.scr.ch + 1 && f.scr.sw <= f.scr.cw + 1 && f.inner.l >= 0 && f.inner.r <= W + 0.5 && f.inner.t >= 0 && f.inner.b <= H + 0.5, { scr: f.scr, inner: f.inner });
+    check(`${name}: board (gameover) form visible, note hidden, rows visible; all controls >= 44px and inside viewport`, d.board.formHidden === false && d.board.noteHidden === true && f.form && f.form.l >= 0 && f.form.r <= W + 0.5 && f.form.b <= H + 0.5 && f.input && f.input.w >= 44 && f.input.h >= 44 && f.submit && f.submit.w >= 44 && f.submit.h >= 44 && f.close && f.close.w >= 44 && f.close.h >= 44 && f.back && f.back.h >= 44 && f.visibleRows >= 1, { form: f.form, input: f.input, submit: f.submit, close: f.close, back: f.back, visibleRows: f.visibleRows });
+    check(`${name}: board (gameover) title/close, list/form/foot do not overlap; input+submit in one row; footer inside viewport`, !rectOverlap(f.title, f.close) && f.list && f.form && f.foot && !rectOverlap(f.list, f.form) && !rectOverlap(f.form, f.foot) && !rectOverlap(f.input, f.submit) && f.foot.b <= H + 0.5 && f.input.t >= 0 && f.submit.t >= 0, { list: f.list, form: f.form, foot: f.foot, input: f.input, submit: f.submit });
+    check(`${name}: board (gameover) no clipped board text`, g.clipped.filter((c) => String(c.sel).includes("board")).length === 0, g.clipped);
+    await checkDom(`${name} board gameover open`, s, d, { copy: false });
+    const cForm = await contrastShot(ctx, page, name, "leaderboard-gameover", `${name}-board-gameover.png`, CONTRAST.board, g);
+    for (const r of cForm) if (!r.passesAA) note(`contrast<AA ${name}/leaderboard-gameover/${r.name}: ${r.ratio}:1 (AA ${r.aaThreshold}, ${r.px || r.fontPx}px/${r.weight}) "${r.text}"`);
+    await page.click("#btn-board-back");
+    await waitOverlayClosed(page, "#screen-board");
+    await sleep(page, 100);
+    s = await state(page);
+    d = await dom(page);
+    eq(`${name}: 返回 closes board back to gameover; focus on join trophy; copy minimal`, { board: s.overlays.board, over: s.overlays.over, active: d.active, txt: d.innerText }, { board: false, over: true, active: "btn-board-join", txt: "0 最佳 0 再来一局 返回首页" });
+    await page.context().close();
+  }
+  note("leaderboard layouts: 390x844, 1440x900, 844x390 and 320x568 all pass board menu / board form fit, tap targets >=44px, non-overlap, own-row highlight, no clipping; board entry on poster/gameover does not disturb the minimal copy or existing UI");
+}
+
+
 /* ================================================================== */
 /* Scenario 9 — responsive layout + contrast + visual states per viewport
 /* ================================================================== */
@@ -2896,6 +3556,9 @@ try {
   await runScenario("resize-flow: 390x844 → 844x390 → 1440x900 → 320x568 while playing", scenarioResize);
   await runScenario("landing-zones (390x844): near miss / near-on / centre / far-on / far miss, no centre snap", scenarioLandingZones);
   await runScenario("fall-interaction (390x844): four-direction topples (over/short × right/left), lean/top/flat short rests, floor contact, no clipping, camera framing", scenarioFallInteraction);
+  await runScenario("leaderboard (390x844): optional join after gameover, ID validation, submit, rank, keep-best, lost-update retry, keyboard isolation", scenarioLeaderboard);
+  await runScenario("leaderboard-network (390x844): list error/retry/empty, submit failure + retry, error UI", scenarioLeaderboardNetwork);
+  await runScenario("leaderboard-layouts (4 viewports): board overlay + form fit, tap targets, no overlap, contrast, copy unchanged", scenarioLeaderboardLayouts);
   await runScenario("layout-mobile-390x844", () => scenarioLayout("mobile-390x844", { width: 390, height: 844 }));
   await runScenario("layout-desktop-1440x900", () => scenarioLayout("desktop-1440x900", { width: 1440, height: 900 }));
   await runScenario("layout-landscape-844x390", () => scenarioLayout("landscape-844x390", { width: 844, height: 390 }));

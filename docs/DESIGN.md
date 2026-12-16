@@ -195,7 +195,55 @@ This is a true four-quadrant rule: `tip = +aim` for over, `tip = −aim` for sho
 
 ---
 
-## 5. Sound (unchanged from the original build)
+## 5. Leaderboard (optional, after game over)
+
+**Goal.** Every finished run can optionally be placed on a public board under a player-supplied display ID; viewing the board is available from the poster and from gameover. Joining is never required and never interrupts `再来一局` / `返回首页`.
+
+### 5.1 Entry points & minimal-copy contract
+
+- Two trophy/leaderboard-bar icon buttons (`board-entry`): `#btn-board-open` at the **bottom-left of the start poster** (`data-label="排行榜"`, aria-label/title `排行榜`), and `#btn-board-join` at the **top-right of gameover** (`data-label="上榜"`, aria-label/title `加入排行榜`; after a successful submit `已上榜`, aria-label `已上榜，查看排行榜`).
+- The visible tiny label is **CSS generated content** (`::after { content: attr(data-label) }`), so the actual DOM text (and `document.body.innerText`) of the poster and gameover is unchanged: `跳一跳 JUMP · JUMP 开始 [最佳 N]` and `[新纪录 ]N 最佳 M 再来一局 返回首页`. Accessible names are real `aria-label`/`title` attributes. This keeps the minimal copy QA contract exact while still being visible & readable.
+- Buttons are 50×50 px on phone (44×44 in compact landscape), `pointer-events:auto` inside the click-through poster, and never overlap the title, CTA, best chip, gameover score or actions.
+
+### 5.2 Board overlay
+
+- `#screen-board` is a `.screen--veil` milk-glass dialog (`role="dialog" aria-modal="true"`, `aria-labelledby="board-title"`), z-index 70 above poster (20) and gameover/pause (40). Opening sets the underlying start/over screens `inert`; closing restores focus to the trophy trigger and the screens' inert state. `Esc`, the top-right ×, the bottom `返回` button and clicking the veil backdrop all close it.
+- Structure: Songti title `排行榜` + small caption `分数越高 · 排名越前`; close icon; note for menu-origin (`每局结束后，可在结算页填写 ID 上榜`); state area; scrollable `<ol>` list; optional form (only from gameover); footer `返回` / (on list error) `重试`.
+- Rows: `rank` (01, 02 …; top 3 old-gold), display ID (`textContent` only, ellipsis + `title`), score (tabular numerals). Rows are 44px min height on phone, 36px compact in landscape. Own row gets `.board-row[data-own="true"]` (soft gold tint + gold-deep name).
+- Display: top **30** rows; if the submitted ID is outside the top 30, append `…` and the own row at its true rank. Stored maximum is **300** entries.
+- States: loading `正在读取排行榜…`; empty `还没有人上榜。`; list error `排行榜暂时连不上，请稍后再试。` + `重试`; list loaded; form submitting `正在上榜…`; success `已上榜 · 第 N 名` (+ `（保留该 ID 最佳 M 分）` when same ID already had a higher score); submit error `上榜失败，请检查网络后再试` (button/input re-enabled; ID and list kept).
+- Layout: base max-width 520px centered; mobile 390×844 fits without overlay scroll; 320×568 fits; 1440×900 centered; 844×390 compact (caption/label/hint hidden; input/button/close/back ≥44px; list scrolls within ~26vh; total ~286px). List owns its own scroll; the screen never needs to scroll in the verified viewports. All board selectors (except the scrollable list) are covered by the geometry/clipping checks in the layout scenario; board text is measured for AA contrast.
+
+### 5.3 Submitting an ID after game over
+
+- Form only appears when the board is opened **from gameover** (`board.source === "gameover"`): `本局得分 N` + `<label for="board-id">你的 ID</label>` + text input (maxlength 16, placeholder `1–16 个字符`, autocomplete off) + `上榜` submit button + hint `只发送 ID 与本局分数 · 可不填，直接返回` + live status (`role=status`, `aria-live=polite`). Opened from menu, the form is hidden and the note is shown instead.
+- On open from gameover: if this run has not submitted, the input is prefilled with the last successfully submitted ID (localStorage `jumpjump.playerId.v1`) and focused; if already submitted, the form is locked (`已上榜`, input & button disabled) with the saved rank/status.
+- ID validation (`cleanBoardId`): NFKC normalize; strip control chars; trim; collapse internal whitespace; 1–16 code points; allowed `/^[\p{L}\p{N}\p{M}_\- .·]+$/u` and at least one letter/number → otherwise specific inline error; input gets `aria-invalid=true` and is refocused; no request is made. Stored server IDs are normalized on read and rendered only via `textContent` (hostile IDs like `<i>坏</i>` appear literally; labels use `title`, no `innerHTML`).
+- Submit (`onBoardSubmit`): disables input/button, sets `正在上榜…`; captures `runScore = state.score`; calls `submitScoreToBoard`; on success sets `board.submitted = {id, score (best for this ID), runScore, rank}`, stores last ID, updates list/highlight and gameover trophy label; on failure sets inline error, re-enables controls and keeps the ID; `Enter` in the input submits the form natively (global game shortcuts are suppressed while the board is open); typing `r`, `p`, `m`, `f`, space in the input does not retrigger retry/pause/mute/fullscreen/charge.
+- `resetRun` clears `board.submitted` + status so every new run can choose to join again; a new gameover resets the trophy label to `上榜`.
+- `board` state is exposed in `window.render_game_to_text()` (`open, source, loading, error, submitting, submitted, entries, total, formVisible, inputValue, inputDisabled, status, statusTone, stateText, joinLabel, joinAria`) plus `overlays.board`, for deterministic tests; DOM is asserted too.
+
+### 5.4 Backend, merge & concurrency
+
+- **Store:** MantleDB (anonymous hosted JSON KV): `https://mantledb.sh/v2/jump-jump-fiersity/leaderboard` — unclaimed public namespace, HTTPS, `Access-Control-Allow-Origin: *`, no account/API key. `leaderboard` is one JSON entry: `{ v: 1, entries: [{ id, score, ts }], updatedAt }`. Limits: 64 KB/entry (board stays ~≤20 KB for 300 entries), 100 entries/namespace other paths unused, 10k requests/24h, kept indefinitely for unclaimed namespaces.
+- **Why this shape:** the free anonymous store has no atomic list-append/sorted-set operation, so the board is a single JSON document owned by this namespace. A per-ID entry scheme was rejected (100-entry cap, 100+ GETs per view); a separate backend account/server was unavailable in this environment; MantleDB was chosen because it is HTTPS/CORS, no-account, and kept indefinitely. It is a **public casual board**: anyone with the endpoint can read/overwrite it; scores are client-submitted and unauthenticated. No anti-cheat is claimed.
+- **Write protocol** (`submitScoreToBoard`): for up to 4 attempts:
+  1. GET board (cache-busted, `cache:'no-store'`, 6.5s abort).
+  2. If same ID exists, target score = `max(existing, new)` and keep the existing `ts`; else `{id, score, ts: now}`.
+  3. Sort by score desc, ts asc, id; keep top 300; if our ID would be trimmed, place it at slot 300 then re-sort.
+  4. POST the merged document (7s abort).
+  5. Read back the board. Success only if our ID is present with score ≥ target; return `{entries, entry, rank}`.
+  6. If our write was lost (concurrent writer), sleep 130–400ms jittered and retry from step 1 (so our write merges with whatever won). Network failures break after 2 attempts (one quick retry) rather than 4 long waits.
+- The QA race test sets the mock server to silently ignore the first POST: the client's read-back misses its ID, re-reads+merges, POSTs again, and both old and new entries survive (`新玩家` rank 4; `小跳_01` kept). Same-ID lower-score test confirms best 6 is retained and the status explains it.
+- **Network isolation:** no fetch on load, menu, gameplay, pause, gameover or retry. Only `openBoard` (GET list) and submit (GET/POST/GET) touch the network. Existing gameplay QA scenarios still show 0 external requests; only the MantleDB origin is allow-listed in the tracker. Data sent: entered ID, run score, timestamps. No scripts/fonts/pixels from third parties.
+
+### 5.5 Failure handling & limits
+
+- List GET error → error text + `重试`; retry re-fetches; empty state resumes normally. Submit network error → inline error, controls re-enabled; user can retry; the current ID/score stay in the form. 503 responses in QA are mocked and browser "Failed to load resource: 503" console logs are filtered precisely for that scenario (2 expected logs); no page errors.
+- No delete/rename/withdraw; the UI never allows lowering an ID's best score. Empty leaderboard initially; the real board was tested end-to-end (write → read-back → reload → persisted → cleanup) outside the mock.
+- Not covered: moderation, profanity filtering, account identity, server-side score validation, multi-region availability, MantleDB terms/limits changes.
+
+## 6. Sound (unchanged from the original build)
 
 Pure WebAudio synthesis, no samples or network: lazy `AudioContext` created on the first gesture; master gain ≈ 0.62 with a transparent soft limiter; every envelope click-free.
 
@@ -209,20 +257,20 @@ Sound is verified numerically (offline renders, peak/RMS, no clipping, mute zero
 
 ---
 
-## 6. Verification
+## 7. Verification
 
-- **Deterministic autopilot** (`tests/autopilot.mjs`, Playwright + local Chromium): **14 scenarios** — main flow, 28-jump perfect chain (bands, small blocks, difficulty cap, height variation), pause/auto-pause, game-over rules/persistence, keyboard & pointer state machine, HUD/mute/fullscreen/audio, touch DPR2, resize, **five landing zones + edge tolerance (just inside rim counts / just outside falls)**, **fall-interaction (forward toppling overshoot, sideways short miss, floor contact, block-clearance metrics, camera framing)**, and four responsive layouts. It checks state, DOM, geometry, contrast, WebGL canvas output, and captures full-page screenshots.
+- **Deterministic autopilot** (`tests/autopilot.mjs`, Playwright + local Chromium): **17 scenarios** — main flow, 28-jump perfect chain (bands, small blocks, difficulty cap, height variation), pause/auto-pause, game-over rules/persistence, keyboard & pointer state machine, HUD/mute/fullscreen/audio, touch DPR2, resize, **five landing zones + edge tolerance (just inside rim counts / just outside falls)**, **fall-interaction (four topple quadrants, lean/top/flat short rests, floor contact, block-clearance metrics, camera framing)**, **leaderboard (mock API: menu/gameover trophy entry, read-only menu grid, loading/empty/error, ID validation, submit, rank, own highlight, keep-best, lost-update retry, keyboard isolation)**, **leaderboard-network (503 list error+retry, failed submit+retry)**, **leaderboard-layouts (4 viewports: board menu + submit form fit, 44px targets, overlap, contrast)**, and four responsive layouts. It checks state, DOM, geometry, contrast, WebGL canvas output, and captures full-page screenshots.
 - **Test hooks**:
-  - `window.render_game_to_text()` — JSON string with mode, score/best/combo/stats, 3D-projected screen coordinates for pawn/current/target, target band/distance/distanceFromPlayer/small/difficulty/topY, current topY, pawn `footY/worldX/worldY/headWorldX/headWorldY/headY/fallKind/fallRest/fallTilt/fallTipX/fallTipY`, hold windows (`min`, `ideal`, `perfectMin`, `perfectMax`, `max`), charge, overlays, rules (landing tolerances, bands, difficulty cap, fallTime, fallLiftRadius, fallPawnLength, fallPawnRadius, heightRanges, initial heights). `fallTipX/Y` is the ground tip direction (`+aim` over / `−aim` short), `fallRest` ∈ `flat|lean|top`, and head world coords let tests verify direction and body clearance independently.
+  - `window.render_game_to_text()` — JSON string with mode, score/best/combo/stats, 3D-projected screen coordinates for pawn/current/target, target band/distance/distanceFromPlayer/small/difficulty/topY, current topY, pawn `footY/worldX/worldY/headWorldX/headWorldY/headY/fallKind/fallRest/fallTilt/fallTipX/fallTipY`, hold windows (`min`, `ideal`, `perfectMin`, `perfectMax`, `max`), charge, overlays (start/pause/over/**board**), **board** (`open/source/loading/error/submitting/submitted/entries/total/formVisible/inputValue/inputDisabled/status/statusTone/stateText/joinLabel/joinAria`), rules. `fallTipX/Y` is the ground tip direction (`+aim` over / `−aim` short), `fallRest` ∈ `flat|lean|top`, and head world coords let tests verify direction and body clearance independently.
   - `window.advanceTime(ms)` — deterministic 60 Hz stepping; rAF only paints in manual mode. Charge durations, jump arcs, camera ease and effects advance on the game clock, so a hold is frame-exact.
 - **Input guards**: 300 ms real-time pointer guard after start/retry (a double-click cannot leak a charge); 300 ms game-time grace before retry/Space/R after game-over.
 - Run `npm test` from the repository root with the server on `http://127.0.0.1:4173`; screenshots and state dumps are written to `output/qa/`. See README for the latest verified counts.
-- **Current verified totals:** see README (autopilot **2079/2079**, 14 scenarios after the current iteration's fixes; 80 screenshots, 59 state JSONs, 79 contrast samples / 0 AA; plus 4/4 skill-client bursts in the local QA run). The public repo's `npm test` runs the deterministic autopilot only.
+- **Current verified totals:** see README (autopilot **2810/2810**, 17 scenarios; 104 screenshots, 60 state JSONs, 158 contrast samples / 0 AA; plus 4/4 skill-client bursts in the local QA run). The public repo's `npm test` runs the deterministic autopilot only.
 - **Not covered**: Safari/iOS/Firefox, real mobile GPUs, human audio review, low-end performance benchmarks.
 
 ---
 
-## 7. References & credits
+## 8. References & credits
 
 - Original game concept and feel: WeChat 小游戏「跳一跳」 (2017). No original assets, code or audio are used.
 - Art direction references collected during design (not redistributed): original 跳一跳 screenshots; clay/ceramic still-life renders; porcelain/chess-piece product photography; minimal editorial UI. Key observations: warm seamless paper studio, long soft daylight shadows, muted mineral pigments, rounded bevels, a glazed white porcelain pawn with a single brass accent, and a poster-like title/CTA layout. Original-game mechanism sources are listed in [`reference-brief.md`](reference-brief.md).

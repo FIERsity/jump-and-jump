@@ -105,7 +105,19 @@
   const STORAGE = {
     best: 'jumpjump.best.v1',
     muted: 'jumpjump.muted.v1',
+    playerId: 'jumpjump.playerId.v1',
   };
+
+  // Optional public leaderboard. Stored as one JSON row on MantleDB's free
+  // anonymous namespace (unclaimed, CORS-open, no account). The page load and
+  // all gameplay stay offline: network is only touched when the user opens
+  // the board or chooses to submit a finished run.
+  const BOARD_API = 'https://mantledb.sh/v2/jump-jump-fiersity/leaderboard';
+  const BOARD_TOP_SHOWN = 30;
+  const BOARD_MAX_ENTRIES = 300;
+  const BOARD_ID_MAX = 16;
+  const BOARD_TIMEOUT_MS = 7000;
+  const BOARD_FETCH_TIMEOUT_MS = 6500;
 
   const SPECIALS = {
     music: { name: '音乐盒', bonus: 10 },
@@ -145,6 +157,20 @@
     newRecord: $('new-record'),
     btnRetry: $('btn-retry'),
     btnHome: $('btn-home'),
+    btnBoardOpen: $('btn-board-open'),
+    btnBoardJoin: $('btn-board-join'),
+    screenBoard: $('screen-board'),
+    btnBoardClose: $('btn-board-close'),
+    btnBoardBack: $('btn-board-back'),
+    boardState: $('board-state'),
+    boardNote: $('board-note'),
+    boardList: $('board-list'),
+    boardForm: $('board-form'),
+    boardRunScore: $('board-run-score'),
+    boardId: $('board-id'),
+    boardSubmit: $('board-submit'),
+    boardStatus: $('board-status'),
+    boardRetry: $('board-retry'),
   };
 
   /* ============================================================
@@ -183,6 +209,21 @@
   const charge = { active: false, startClock: 0, holdMs: 0, power: 0, source: null, pointerId: null };
   let jump = null;
   let fall = null;
+
+  // Leaderboard UI/network state (not part of the run score state).
+  const board = {
+    open: false,
+    source: null,      // 'menu' | 'gameover'
+    entries: [],       // normalized, sorted top entries on screen
+    loading: false,
+    error: null,       // list load error ('connect') or null
+    submitting: false,
+    submitted: null,   // { id, score, runScore, rank } for the current run
+    statusText: '',
+    statusTone: 'muted',
+    loadSeq: 0,
+    idInvalid: false,
+  };
 
   let activePointerId = null;
   let inputSource = null;
@@ -359,6 +400,389 @@
     if (dom.hud) {
       dom.hud.setAttribute('aria-hidden', mode === 'menu' || mode === 'gameover' ? 'true' : 'false');
     }
+  }
+
+
+  /* ============================================================
+   *  Leaderboard (optional; network only on open / submit)
+   * ============================================================ */
+
+  function sortBoardEntries(entries) {
+    return entries.slice().sort((a, b) => b.score - a.score || a.ts - b.ts || a.id.localeCompare(b.id));
+  }
+
+  // Accept only well-formed {id, score, ts}; coerce display IDs, dedupe by id
+  // keeping the best score, sort, keep the stored top list. All IDs are later
+  // rendered with textContent only (never innerHTML).
+  function normalizeBoardEntries(raw) {
+    if (!Array.isArray(raw)) return [];
+    const map = new Map();
+    for (const e of raw) {
+      if (!e || typeof e !== 'object') continue;
+      let id = String(e.id == null ? '' : e.id).replace(/[\u0000-\u001f\u007f]/g, '').replace(/\s+/g, ' ').trim();
+      if (!id) continue;
+      id = [...id].slice(0, 24).join('');
+      const scoreN = Math.floor(Number(e.score));
+      if (!Number.isFinite(scoreN) || scoreN < 0 || scoreN > 999999) continue;
+      const tsN = Number.isFinite(Number(e.ts)) ? Number(e.ts) : 0;
+      const prev = map.get(id);
+      if (!prev || scoreN > prev.score || (scoreN === prev.score && tsN < prev.ts)) {
+        map.set(id, { id, score: scoreN, ts: tsN });
+      }
+    }
+    return sortBoardEntries([...map.values()]).slice(0, BOARD_MAX_ENTRIES);
+  }
+
+  function cleanBoardId(raw) {
+    const normalized = String(raw == null ? '' : raw).normalize('NFKC').replace(/[\u0000-\u001f\u007f]/g, '').trim().replace(/\s+/g, ' ');
+    if (!normalized) return { ok: false, error: '请先填写 ID' };
+    if ([...normalized].length > BOARD_ID_MAX) return { ok: false, error: `ID 最多 ${BOARD_ID_MAX} 个字符` };
+    if (!/^[\p{L}\p{N}\p{M}_\- .·]+$/u.test(normalized) || !/[\p{L}\p{N}]/u.test(normalized)) {
+      return { ok: false, error: 'ID 只能包含文字、数字、空格和 _ - . ·' };
+    }
+    return { ok: true, value: normalized };
+  }
+
+  async function fetchBoardEntries() {
+    const ctl = new AbortController();
+    const tid = setTimeout(() => ctl.abort(), BOARD_FETCH_TIMEOUT_MS);
+    let res;
+    try {
+      res = await fetch(`${BOARD_API}?t=${Date.now()}`, {
+        method: 'GET',
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+        signal: ctl.signal,
+      });
+    } finally {
+      clearTimeout(tid);
+    }
+    if (res.status === 404) return [];
+    if (!res.ok) throw new Error(`board get ${res.status}`);
+    let data;
+    try {
+      data = await res.json();
+    } catch {
+      return [];
+    }
+    return normalizeBoardEntries(data && data.entries);
+  }
+
+  async function postBoardEntries(entries) {
+    const ctl = new AbortController();
+    const tid = setTimeout(() => ctl.abort(), BOARD_TIMEOUT_MS);
+    let res;
+    try {
+      res = await fetch(BOARD_API, {
+        method: 'POST',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ v: 1, entries, updatedAt: Date.now() }),
+        signal: ctl.signal,
+      });
+    } finally {
+      clearTimeout(tid);
+    }
+    if (!res.ok) throw new Error(`board post ${res.status}`);
+  }
+
+  // Optimistic read-merge-write with read-back verification. The shareable
+  // board is one JSON row (the anonymous store has no atomic list append), so
+  // a concurrent submit can overwrite a previous read; if our own ID is
+  // missing after write, re-read, merge and retry (4 attempts). Same ID keeps
+  // the higher score.
+  async function submitScoreToBoard(id, score) {
+    let lastErr = null;
+    let networkFailures = 0;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const entries = await fetchBoardEntries();
+        const map = new Map(entries.map((e) => [e.id, e]));
+        const prev = map.get(id);
+        const targetScore = prev ? Math.max(prev.score, score) : score;
+        const entry = { id, score: targetScore, ts: prev ? prev.ts : Date.now() };
+        map.set(id, entry);
+        let merged = sortBoardEntries([...map.values()]);
+        if (merged.length > BOARD_MAX_ENTRIES) {
+          merged = merged.slice(0, BOARD_MAX_ENTRIES);
+          if (!merged.some((e) => e.id === id)) {
+            merged[BOARD_MAX_ENTRIES - 1] = entry;
+            merged = sortBoardEntries(merged);
+          }
+        }
+        await postBoardEntries(merged);
+        const after = await fetchBoardEntries();
+        const mine = after.find((e) => e.id === id);
+        if (mine && mine.score >= targetScore) {
+          return { entries: after, entry: mine, rank: after.findIndex((e) => e.id === id) + 1 };
+        }
+      } catch (err) {
+        lastErr = err;
+        networkFailures += 1;
+        if (networkFailures >= 2) break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 130 + attempt * 140 + Math.floor(Math.random() * 60)));
+    }
+    throw lastErr || new Error('board busy');
+  }
+
+  function readPlayerId() {
+    return String(readStore(STORAGE.playerId, '') || '').trim().slice(0, BOARD_ID_MAX * 2);
+  }
+
+  function syncBoardJoinButton() {
+    if (!dom.btnBoardJoin) return;
+    const done = !!board.submitted;
+    const label = done ? '已上榜' : '上榜';
+    const aria = done ? '已上榜，查看排行榜' : '加入排行榜';
+    if (dom.btnBoardJoin.dataset.label !== label) dom.btnBoardJoin.dataset.label = label;
+    dom.btnBoardJoin.setAttribute('aria-label', aria);
+    dom.btnBoardJoin.title = aria;
+  }
+
+  function boardSuccessText() {
+    const sub = board.submitted;
+    if (!sub) return '';
+    const idx = board.entries.findIndex((e) => e.id === sub.id);
+    if (idx >= 0) {
+      sub.rank = idx + 1;
+      sub.score = board.entries[idx].score;
+    }
+    const bestKept = sub.score > sub.runScore ? `（保留该 ID 最佳 ${sub.score} 分）` : '';
+    return `已上榜 · 第 ${sub.rank} 名${bestKept}`;
+  }
+
+  function makeBoardRow(entry, rank, own) {
+    const li = document.createElement('li');
+    li.className = 'board-row';
+    li.dataset.own = own ? 'true' : 'false';
+    const rk = document.createElement('span');
+    rk.className = 'board-rank';
+    rk.textContent = String(rank).padStart(2, '0');
+    const nm = document.createElement('span');
+    nm.className = 'board-name';
+    nm.textContent = entry.id;
+    nm.title = entry.id;
+    const pt = document.createElement('span');
+    pt.className = 'board-points';
+    pt.textContent = String(entry.score);
+    li.append(rk, nm, pt);
+    return li;
+  }
+
+  function renderBoardList() {
+    if (!dom.boardList) return;
+    dom.boardList.textContent = '';
+    const ownId = board.submitted ? board.submitted.id : null;
+    const entries = board.entries;
+    const shown = entries.slice(0, BOARD_TOP_SHOWN);
+    for (let i = 0; i < shown.length; i++) {
+      dom.boardList.appendChild(makeBoardRow(shown[i], i + 1, shown[i].id === ownId));
+    }
+    const ownIdx = ownId ? entries.findIndex((e) => e.id === ownId) : -1;
+    if (ownIdx >= BOARD_TOP_SHOWN) {
+      const sep = document.createElement('li');
+      sep.className = 'board-sep';
+      sep.textContent = '…';
+      dom.boardList.appendChild(sep);
+      dom.boardList.appendChild(makeBoardRow(entries[ownIdx], ownIdx + 1, true));
+    }
+  }
+
+  function syncBoardUi() {
+    const open = board.open;
+    const formOn = open && board.source === 'gameover';
+    if (dom.boardNote) dom.boardNote.hidden = !(open && board.source === 'menu');
+    if (dom.boardForm) dom.boardForm.hidden = !formOn;
+    if (formOn) {
+      const submitted = !!board.submitted;
+      if (dom.boardRunScore) dom.boardRunScore.textContent = String(state.score);
+      if (dom.boardId) {
+        dom.boardId.disabled = submitted || board.submitting;
+        dom.boardId.setAttribute('aria-invalid', board.idInvalid ? 'true' : 'false');
+      }
+      if (dom.boardSubmit) {
+        dom.boardSubmit.disabled = submitted || board.submitting;
+        dom.boardSubmit.textContent = submitted ? '已上榜' : board.submitting ? '上榜中…' : '上榜';
+      }
+      if (dom.boardStatus) {
+        dom.boardStatus.textContent = board.statusText || '';
+        dom.boardStatus.dataset.tone = board.statusTone || 'muted';
+      }
+    }
+    let stateText = '';
+    let stateTone = 'muted';
+    if (open) {
+      if (board.loading) stateText = '正在读取排行榜…';
+      else if (board.error) { stateText = '排行榜暂时连不上，请稍后再试。'; stateTone = 'error'; }
+      else if (!board.entries.length) stateText = '还没有人上榜。';
+    }
+    if (dom.boardState) {
+      dom.boardState.textContent = stateText;
+      dom.boardState.hidden = !stateText;
+      dom.boardState.dataset.tone = stateTone;
+    }
+    const listOn = open && !board.loading && !board.error && board.entries.length > 0;
+    if (dom.boardList) {
+      dom.boardList.hidden = !listOn;
+      if (listOn) renderBoardList();
+      else dom.boardList.textContent = '';
+    }
+    if (dom.boardRetry) dom.boardRetry.hidden = !(open && !!board.error && !board.loading);
+    syncBoardJoinButton();
+  }
+
+  async function loadBoardView() {
+    if (!board.open || board.submitting) return;
+    const seq = ++board.loadSeq;
+    board.loading = true;
+    board.error = null;
+    syncBoardUi();
+    try {
+      const entries = await fetchBoardEntries();
+      if (seq !== board.loadSeq || !board.open) return;
+      board.entries = entries;
+      board.loading = false;
+      board.error = null;
+      if (board.submitted && board.statusTone === 'ok') board.statusText = boardSuccessText();
+    } catch {
+      if (seq !== board.loadSeq || !board.open) return;
+      board.entries = [];
+      board.loading = false;
+      board.error = 'connect';
+    }
+    syncBoardUi();
+  }
+
+  function openBoard(source) {
+    if (board.open) return;
+    if (state.mode !== 'menu' && state.mode !== 'gameover') return;
+    board.open = true;
+    board.source = state.mode;
+    board.entries = [];
+    board.loading = true;
+    board.error = null;
+    board.submitting = false;
+    board.idInvalid = false;
+    if (board.source === 'gameover') {
+      if (board.submitted) {
+        board.statusText = boardSuccessText();
+        board.statusTone = 'ok';
+      } else {
+        board.statusText = '';
+        board.statusTone = 'muted';
+      }
+      if (dom.boardId) dom.boardId.value = board.submitted ? board.submitted.id : readPlayerId();
+    } else {
+      board.statusText = '';
+      board.statusTone = 'muted';
+      if (dom.boardId) dom.boardId.value = '';
+    }
+    if (dom.app) dom.app.dataset.boardOpen = 'true';
+    setScreen(dom.screenBoard, true);
+    if (dom.screenStart) dom.screenStart.inert = true;
+    if (dom.screenOver) dom.screenOver.inert = true;
+    syncBoardUi();
+    if (board.source === 'gameover' && !board.submitted) focusEl(dom.boardId);
+    else focusEl(dom.btnBoardClose);
+    sfx('playUi', 'click');
+    void loadBoardView();
+  }
+
+  function closeBoard() {
+    if (!board.open) return;
+    const source = board.source;
+    board.open = false;
+    board.loadSeq += 1;
+    board.loading = false;
+    board.submitting = false;
+    board.entries = [];
+    board.error = null;
+    if (dom.app) dom.app.dataset.boardOpen = 'false';
+    setScreen(dom.screenBoard, false);
+    if (dom.screenStart) dom.screenStart.inert = !dom.screenStart.classList.contains('is-open');
+    if (dom.screenOver) dom.screenOver.inert = !dom.screenOver.classList.contains('is-open');
+    if (dom.screenPause) dom.screenPause.inert = !dom.screenPause.classList.contains('is-open');
+    board.source = null;
+    syncBoardUi();
+    focusEl(source === 'gameover' ? dom.btnBoardJoin : dom.btnBoardOpen);
+  }
+
+  function onBoardIdInput() {
+    if (!dom.boardId) return;
+    if (board.idInvalid) board.idInvalid = false;
+    if (board.statusTone === 'error' && !board.submitting) {
+      board.statusText = '';
+      board.statusTone = 'muted';
+    }
+    if (dom.boardId.getAttribute('aria-invalid') === 'true') dom.boardId.setAttribute('aria-invalid', 'false');
+    if (dom.boardStatus) {
+      dom.boardStatus.textContent = board.statusText;
+      dom.boardStatus.dataset.tone = board.statusTone;
+    }
+  }
+
+  async function onBoardSubmit(e) {
+    if (e) e.preventDefault();
+    if (!board.open || board.source !== 'gameover' || state.mode !== 'gameover') return;
+    if (board.submitting || board.submitted) return;
+    if (!dom.boardId) return;
+    const checked = cleanBoardId(dom.boardId.value);
+    if (!checked.ok) {
+      board.idInvalid = true;
+      board.statusText = checked.error;
+      board.statusTone = 'error';
+      syncBoardUi();
+      focusEl(dom.boardId);
+      return;
+    }
+    dom.boardId.value = checked.value;
+    board.idInvalid = false;
+    board.loadSeq += 1; // cancel an in-flight list load; submit re-reads itself
+    board.loading = false;
+    board.error = null;
+    board.submitting = true;
+    board.statusText = '正在上榜…';
+    board.statusTone = 'muted';
+    syncBoardUi();
+    const runScore = state.score;
+    try {
+      const res = await submitScoreToBoard(checked.value, runScore);
+      board.entries = res.entries;
+      board.error = null;
+      board.loading = false;
+      board.submitted = { id: checked.value, score: res.entry.score, runScore, rank: res.rank };
+      writeStore(STORAGE.playerId, checked.value);
+      board.statusTone = 'ok';
+      board.statusText = boardSuccessText();
+      if (board.open) syncBoardUi();
+      syncBoardJoinButton();
+      if (board.open) focusEl(dom.btnBoardClose);
+    } catch {
+      board.statusText = '上榜失败，请检查网络后再试';
+      board.statusTone = 'error';
+      board.submitting = false;
+      if (board.open) {
+        syncBoardUi();
+        if (!board.entries.length) void loadBoardView();
+      }
+    } finally {
+      board.submitting = false;
+      if (board.open) syncBoardUi();
+    }
+  }
+
+  function resetBoardForRun() {
+    board.submitted = null;
+    board.submitting = false;
+    board.loading = false;
+    board.error = null;
+    board.entries = [];
+    board.idInvalid = false;
+    board.statusText = '';
+    board.statusTone = 'muted';
+    board.loadSeq += 1;
+    syncBoardJoinButton();
   }
 
   /* ============================================================
@@ -633,6 +1057,7 @@
     charge.power = 0;
     charge.source = null;
     charge.pointerId = null;
+    resetBoardForRun();
     buildInitialScene();
     if (scene && !sceneFailed) {
       scene.clearTransient();
@@ -642,6 +1067,7 @@
   }
 
   function startRun() {
+    if (board.open) return;
     const fromMenu = state.mode === 'menu';
     unlockAudio();
     resetRun({ snap: !fromMenu });
@@ -656,6 +1082,7 @@
   }
 
   function goHome() {
+    if (board.open) return;
     if (state.mode !== 'gameover' && state.mode !== 'paused') return;
     unlockAudio();
     resetRun({ snap: true });
@@ -706,6 +1133,15 @@
     if (dom.finalBest) dom.finalBest.textContent = String(state.best);
     if (dom.newRecord) dom.newRecord.hidden = !state.newRecord;
     state.overReadyAt = state.clock + OVER_INPUT_DELAY;
+    board.submitted = null;
+    board.submitting = false;
+    board.loading = false;
+    board.error = null;
+    board.idInvalid = false;
+    board.statusText = '';
+    board.statusTone = 'muted';
+    board.loadSeq += 1;
+    syncBoardJoinButton();
     setMode('gameover');
     setScreen(dom.screenOver, true);
     focusEl(dom.btnRetry);
@@ -1386,6 +1822,19 @@
     const isSpace = key === ' ' || key === 'Spacebar' || e.code === 'Space';
     const control = isControlTarget(e.target);
 
+    // Leaderboard overlay owns the keyboard while open: Esc closes, typing /
+    // Enter in the ID form stays native, game shortcuts (Space/R/P/M/F) are off.
+    if (board.open) {
+      if (key === 'Escape') {
+        e.preventDefault();
+        closeBoard();
+      }
+      return;
+    }
+    if (e.target && typeof e.target.closest === 'function' && e.target.closest('input, textarea, select, [contenteditable="true"]')) {
+      return;
+    }
+
     if (isSpace) {
       if (e.repeat) {
         if (!control) e.preventDefault();
@@ -1478,6 +1927,7 @@
   }
 
   function onKeyUp(e) {
+    if (board.open) return;
     const isSpace = e.key === ' ' || e.key === 'Spacebar' || e.code === 'Space';
     if (!isSpace) return;
     if (suppressSpaceUntilUp) {
@@ -1623,6 +2073,20 @@
       sfx('playUi', 'click');
       toggleFullscreen();
     });
+    wireButton(dom.btnBoardOpen, () => openBoard('menu'));
+    wireButton(dom.btnBoardJoin, () => openBoard('gameover'));
+    wireButton(dom.btnBoardClose, () => closeBoard());
+    wireButton(dom.btnBoardBack, () => closeBoard());
+    wireButton(dom.boardRetry, () => {
+      if (!board.loading && !board.submitting) void loadBoardView();
+    });
+    if (dom.boardForm) dom.boardForm.addEventListener('submit', onBoardSubmit);
+    if (dom.boardId) dom.boardId.addEventListener('input', onBoardIdInput);
+    if (dom.screenBoard) {
+      dom.screenBoard.addEventListener('click', (e) => {
+        if (e.target === dom.screenBoard) closeBoard();
+      });
+    }
   }
 
   /* ============================================================
@@ -1730,6 +2194,25 @@
         start: !!(dom.screenStart && dom.screenStart.classList.contains('is-open')),
         pause: !!(dom.screenPause && dom.screenPause.classList.contains('is-open')),
         over: !!(dom.screenOver && dom.screenOver.classList.contains('is-open')),
+        board: board.open,
+      },
+      board: {
+        open: board.open,
+        source: board.source,
+        loading: board.loading,
+        error: board.error || null,
+        submitting: board.submitting,
+        submitted: board.submitted ? { id: board.submitted.id, score: board.submitted.score, runScore: board.submitted.runScore, rank: board.submitted.rank } : null,
+        entries: board.entries.map((e) => ({ id: e.id, score: e.score })),
+        total: board.entries.length,
+        formVisible: !!(board.open && board.source === 'gameover'),
+        inputValue: dom.boardId ? dom.boardId.value : '',
+        inputDisabled: dom.boardId ? dom.boardId.disabled : null,
+        status: board.statusText,
+        statusTone: board.statusTone,
+        stateText: dom.boardState ? (dom.boardState.hidden ? '' : dom.boardState.textContent || '') : '',
+        joinLabel: dom.btnBoardJoin ? dom.btnBoardJoin.dataset.label || null : null,
+        joinAria: dom.btnBoardJoin ? dom.btnBoardJoin.getAttribute('aria-label') : null,
       },
       fullscreen: !!(document.fullscreenElement || document.webkitFullscreenElement),
       rules: {
@@ -1819,6 +2302,8 @@
     setScreen(dom.screenStart, true);
     setScreen(dom.screenPause, false);
     setScreen(dom.screenOver, false);
+    setScreen(dom.screenBoard, false);
+    syncBoardJoinButton();
     updateHud();
     bindEvents();
 
