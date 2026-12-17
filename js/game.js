@@ -39,6 +39,8 @@
   const JUMP_MIN = 38;
   const JUMP_RANGE = 250;
   const SHORT_TAP_MS = 110;
+  const AUTO_DISTANCE = 180; // between the medium and far bands
+  const AUTO_HOLD_MS = 340;
   const SHORT_HOP_ARC = 32;
   // Landing geometry: the piece keeps its true landing point. A block gives
   // five zones along the jump line — short miss / near-on / centre / far-on /
@@ -209,7 +211,7 @@
   let player = { x: 0, y: 0 };
   let landT = 9;
 
-  const charge = { active: false, startClock: 0, holdMs: 0, power: 0, source: null, pointerId: null };
+  const charge = { active: false, startClock: 0, startedAt: 0, holdMs: 0, power: 0, source: null, pointerId: null };
   let jump = null;
   let fall = null;
 
@@ -268,10 +270,10 @@
     return readStore(STORAGE.muted, '0') === '1';
   }
 
-  // Optional trajectory assist. Off by default (the pure game is unchanged);
-  // the setting persists across runs/reloads like mute does.
+  // Honour previous explicit choices. Only new players start in automatic mode.
   function readAssist() {
-    return readStore(STORAGE.assist, '0') === '1';
+    const saved = readStore(STORAGE.assist, 'auto');
+    return saved === '1' ? 'full' : saved === '0' ? 'off' : 'auto';
   }
 
   /* ============================================================
@@ -318,19 +320,27 @@
     dom.btnSound.setAttribute('aria-label', state.muted ? '开启声音' : '关闭声音');
   }
 
+  const assistNames = { auto: '远跳辅助', full: '全程辅助', off: '辅助已关' };
+  const nextAssist = { auto: 'full', full: 'off', off: 'auto' };
+  let feedbackTimer;
   function syncAssistUi() {
-    if (!dom.btnAssist) return;
-    dom.btnAssist.dataset.assist = String(state.assist);
-    dom.btnAssist.setAttribute('aria-pressed', String(state.assist));
-    dom.btnAssist.setAttribute('aria-label', state.assist ? '关闭辅助抛物线' : '开启辅助抛物线');
-    dom.btnAssist.title = state.assist ? '辅助抛物线：开' : '辅助抛物线：关';
+    const btn = dom.btnAssist;
+    const mode = state.assist;
+    btn.dataset.mode = mode;
+    btn.dataset.assist = String(mode !== 'off');
+    btn.setAttribute('aria-pressed', mode === 'auto' ? 'mixed' : String(mode === 'full'));
+    btn.title = { auto: '远跳辅助，切换为全程辅助', full: '全程辅助，点击关闭', off: '辅助已关，开启远跳辅助' }[mode];
+    btn.setAttribute('aria-label', btn.title);
   }
 
   function toggleAssist() {
-    state.assist = !state.assist;
-    writeStore(STORAGE.assist, state.assist ? '1' : '0');
+    state.assist = nextAssist[state.assist];
+    writeStore(STORAGE.assist, { full: '1', off: '0', auto: 'auto' }[state.assist]);
     syncAssistUi();
-    sfx('playUi', state.assist ? 'toggle' : 'click');
+    dom.btnAssist.dataset.feedback = assistNames[state.assist];
+    clearTimeout(feedbackTimer);
+    feedbackTimer = setTimeout(() => delete dom.btnAssist.dataset.feedback, 1150);
+    sfx('playUi', state.assist === 'off' ? 'click' : 'toggle');
   }
 
   function toggleMute() {
@@ -1176,11 +1186,18 @@
    *  Input
    * ============================================================ */
 
-  function beginCharge(source, pointerId) {
+  function inputTime(event) {
+    const now = performance.now();
+    return event.timeStamp > 0 && event.timeStamp <= now ? event.timeStamp : now;
+  }
+
+  function beginCharge(source, pointerId, event) {
     if (state.mode !== 'idle') return;
     unlockAudio();
     charge.active = true;
     charge.startClock = state.clock;
+    delete dom.btnAssist.dataset.feedback;
+    charge.startedAt = inputTime(event);
     charge.holdMs = 0;
     charge.power = 0;
     charge.source = source;
@@ -1191,19 +1208,25 @@
     setMode('charging');
   }
 
+  // Simulation steps are capped on slow frames. Input duration must not be.
+  function elapsedChargeMs(event) {
+    return state.manual ? Math.max(0, (state.clock - charge.startClock) * 1000)
+      : Math.max(0, (event ? inputTime(event) : performance.now()) - charge.startedAt);
+  }
+
   function updateChargeState() {
-    charge.holdMs = Math.max(0, (state.clock - charge.startClock) * 1000);
+    charge.holdMs = elapsedChargeMs();
     charge.power = clamp(charge.holdMs / MAX_HOLD_MS, 0, 1);
     sfx('updateCharge', charge.power);
   }
 
-  function releaseCharge() {
+  function releaseCharge(event) {
     if (state.mode !== 'charging') {
       activePointerId = null;
       inputSource = null;
       return;
     }
-    const holdMs = Math.max(0, (state.clock - charge.startClock) * 1000);
+    const holdMs = elapsedChargeMs(event);
     const power = clamp(holdMs / MAX_HOLD_MS, 0, 1);
     charge.holdMs = holdMs;
     charge.power = power;
@@ -1253,7 +1276,7 @@
   // Predict the current charge's flight: same aim, distance, arc and height
   // interpolation as startJump()/getPlayerPose(). Purely local; no RNG, no
   // network, no state changes — safe to call every frame and from test payloads.
-  function computeJumpPreview(power, holdMs) {
+  function computeJumpPreview(power, holdMs, sample = true) {
     const cur = platforms[currentIndex];
     const target = platforms[targetIndex];
     if (!cur || !target) return null;
@@ -1274,7 +1297,7 @@
     const arc = 52 + 66 * power + Math.max(0, endTopY - startTopY) / AIR_SCALE * 0.10;
     const points = [];
     const STEPS = 16;
-    for (let i = 0; i <= STEPS; i++) {
+    for (let i = 0; sample && i <= STEPS; i++) {
       const p = i / STEPS;
       points.push({
         x: player.x + (endX - player.x) * p,
@@ -1303,8 +1326,15 @@
   }
 
   function getAssistState() {
-    if (!state.assist) return { enabled: false, visible: false, preview: null };
+    if (state.assist === 'off') return { enabled: false, visible: false, preview: null };
     if (state.mode !== 'charging') return { enabled: true, visible: false, preview: null };
+    // The far band alone can be misleading after an off-centre landing.
+    // Use actual foot-to-centre distance, leaving >= 256 ms to react.
+    const target = platforms[targetIndex];
+    if (state.assist === 'auto' && (charge.holdMs < AUTO_HOLD_MS ||
+        !target || Math.hypot(target.x - player.x, target.y - player.y) < AUTO_DISTANCE)) {
+      return { enabled: true, visible: false, preview: null };
+    }
     const preview = computeJumpPreview(charge.power, charge.holdMs);
     return { enabled: true, visible: !!(preview && !preview.shortHop), preview };
   }
@@ -1353,19 +1383,9 @@
       return;
     }
 
-    // Aim at the next block's centre from where the pawn actually stands.
-    const aimX = target.x - player.x;
-    const aimY = target.y - player.y;
-    const aimDist = Math.hypot(aimX, aimY) || 1;
-    const dirX = aimX / aimDist;
-    const dirY = aimY / aimDist;
-    const jumpDist = JUMP_MIN + power * JUMP_RANGE;
-    const endX = player.x + dirX * jumpDist;
-    const endY = player.y + dirY * jumpDist;
-    const startTopY = cur.topY ?? BLOCK_TOP;
-    const endTopY = target.topY ?? BLOCK_TOP;
-    // A little extra clearance when jumping up onto a tall pedestal.
-    const arc = 52 + 66 * power + Math.max(0, endTopY - startTopY) / AIR_SCALE * 0.10;
+    // Share the predicted endpoint and arc exactly. Flight needs no samples.
+    const { dirX, dirY, endX, endY, jumpDist, startTopY, endTopY, arc } =
+      computeJumpPreview(power, holdMs, false);
     const duration = JUMP_BASE_TIME + JUMP_TIME_RANGE * power;
 
     jump = {
@@ -1734,7 +1754,11 @@
       if (fall.t >= FALL_TIME) finishRun();
     }
 
-    if (scene && !sceneFailed) scene.update(getSceneFrame(), dt);
+    if (scene && !sceneFailed) {
+      const snapshot = getSceneFrame();
+      scene.update(snapshot, dt);
+      return snapshot;
+    }
   }
 
   function getPlayerPose() {
@@ -1858,9 +1882,9 @@
     };
   }
 
-  function render() {
+  function render(snapshot) {
     if (!scene || sceneFailed) return;
-    scene.render(getSceneFrame());
+    scene.render(snapshot || getSceneFrame());
   }
 
   function advanceTime(ms) {
@@ -1903,14 +1927,14 @@
     if (e.cancelable) e.preventDefault();
     activePointerId = e.pointerId;
     inputSource = 'pointer';
-    beginCharge('pointer', e.pointerId);
+    beginCharge('pointer', e.pointerId, e);
   }
 
   function onPointerUp(e) {
     if (inputSource !== 'pointer' || e.pointerId !== activePointerId) return;
     if (state.mode === 'charging') {
       if (e.cancelable) e.preventDefault();
-      releaseCharge();
+      releaseCharge(e);
     } else {
       activePointerId = null;
       inputSource = null;
@@ -1968,7 +1992,7 @@
         e.preventDefault();
         unlockAudio();
         spaceHeld = true;
-        beginCharge('keyboard', null);
+        beginCharge('keyboard', null, e);
         return;
       }
       e.preventDefault();
@@ -2044,7 +2068,7 @@
     }
     if (inputSource === 'keyboard' && state.mode === 'charging') {
       if (e.cancelable) e.preventDefault();
-      releaseCharge();
+      releaseCharge(e);
     }
     spaceHeld = false;
   }
@@ -2348,6 +2372,7 @@
         const a = getAssistState();
         const p = a.preview;
         return {
+          mode: state.assist,
           enabled: a.enabled,
           visible: a.visible,
           shortHop: p ? p.shortHop : null,
@@ -2429,8 +2454,8 @@
     lastFrameTs = now;
     if (!Number.isFinite(dt) || dt < 0) dt = 0;
     dt = Math.min(dt, 0.05);
-    if (dt > 0) update(dt);
-    render();
+    if (state.mode === 'paused' && !scene.snapNext && !scene.lastFrame?.assist) return;
+    render(dt > 0 ? update(dt) : null);
   }
 
   function init() {
@@ -2460,8 +2485,7 @@
     window.__jumpScene = scene;
 
     // Paint the menu still life immediately, before the first rAF tick.
-    update(0.0001);
-    render();
+    render(update(0.0001));
 
     lastFrameTs = performance.now();
     window.requestAnimationFrame(frame);

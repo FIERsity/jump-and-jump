@@ -4,8 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>跳一跳</title>
-  <meta name="description" content="跳一跳 — 一款安静的纸上跳跃游戏。极简界面，雕塑感 3D 场景。">
-  <meta name="theme-color" content="#F2EDE3">
+  <meta name="description" content="跳一跳 — 长按蓄力，松开起跳。白瓷棋子与几何色块组成的极简跳跃游戏。">
+  <meta name="theme-color" content="#f6f0e7">
   <meta name="color-scheme" content="light">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
@@ -40,12 +40,14 @@
             <path d="M9.2 4.8v4.4H4.8M14.8 4.8v4.4h4.4M9.2 19.2v-4.4H4.8M14.8 19.2v-4.4h4.4" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </button>
-        <button id="btn-assist" class="icon-btn icon-btn--assist" type="button" aria-label="开启辅助抛物线" aria-pressed="false" data-assist="false" title="辅助抛物线：关">
-          <svg class="icon icon-assist" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-            <path d="M4.1 18.6c2.4 0 4.2-1.5 5.4-3.6 1.5-2.6 2.4-5.8 3.6-8.1.8-1.6 2-2.6 3.8-2.8" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-dasharray="0.1 2.9"/>
-            <circle cx="4.1" cy="18.6" r="1.7" fill="currentColor"/>
-            <circle cx="17.3" cy="4.1" r="2.3" fill="none" stroke="currentColor" stroke-width="1.35"/>
-            <circle cx="17.3" cy="4.1" r=".8" fill="currentColor"/>
+        <button id="btn-assist" class="icon-btn icon-btn--assist" type="button" aria-label="远跳辅助，切换为全程辅助" aria-pressed="mixed" data-mode="auto" data-assist="true" title="远跳辅助，切换为全程辅助">
+          <svg class="icon icon-assist" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+            <g class="eye-on">
+              <path d="M1.8 12Q12 -2 22.2 12Q12 26 1.8 12Z"/>
+              <circle cx="12" cy="12" r="3.1"/>
+            </g>
+            <path class="eye-off" d="M3 3l18 18M6.6 6.6A16 16 0 0 0 1.8 12Q8 21 16 18M10 5.2Q17 4 22.2 12q-1 1.8-3.1 3.6M9.8 9.8a3.1 3.1 0 0 0 4.4 4.4"/>
+            <path class="eye-auto" stroke="none" fill="currentColor" d="M19.8 0l1 2.9 3.1 1-3.1 1-1 3-1-3-3-1 3-1Z"/>
           </svg>
         </button>
         <button id="btn-pause" class="icon-btn" type="button" aria-label="暂停">

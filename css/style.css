@@ -9,13 +9,13 @@
   --paper: #F2EDE3;
   --paper-lift: #F7F3EB;
   --paper-deep: #EAE3D6;
-  --ink: #1E1F22;
+  --ink: #263750;
   --ink-hover: #2B2C30;
   --ink-press: #141518;
-  --muted: #5F5A53;
+  --muted: #49405A;
   --hairline: rgba(30, 31, 34, .14);
   --gold: #A47F45;
-  --gold-deep: #7E5E2E;
+  --gold-deep: #244561;
   --coral: #C0695A;
 
   --font-display: "Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", "SimSun", serif;
@@ -135,7 +135,7 @@ svg { display: block; }
   user-select: none;
 }
 
-/* ---------- HUD: bare score + three quiet icons ---------- */
+/* ---------- HUD: bare score + four quiet icons ---------- */
 .hud {
   position: fixed;
   inset: 0;
@@ -204,7 +204,7 @@ svg { display: block; }
   height: 44px;
   border-radius: 50%;
   color: var(--ink);
-  opacity: .58;
+  opacity: .78;
   background: transparent;
   transition: opacity .2s var(--ease), background-color .2s var(--ease),
     box-shadow .2s var(--ease), transform .16s var(--ease);
@@ -230,7 +230,7 @@ svg { display: block; }
 }
 
 /* Optional trajectory assist: off = same quiet opacity as the other icons;
-   on = old-gold mark so the state is visible without adding any text. */
+   on = open eye so the state is visible without adding any text. */
 .icon-btn--assist[data-assist="true"] {
   opacity: 1;
   color: var(--gold-deep);
@@ -239,6 +239,23 @@ svg { display: block; }
 .icon-btn--assist[data-assist="true"]:focus-visible {
   background: rgba(164, 127, 69, .10);
   box-shadow: inset 0 0 0 1px rgba(126, 94, 46, .32);
+}
+
+[data-assist="false"] .eye-on,
+[data-assist="true"] .eye-off,
+.icon-btn--assist:not([data-mode="auto"]) .eye-auto { display: none; }
+.icon-btn--assist[data-feedback]::after {
+  content: attr(data-feedback);
+  position: absolute;
+  top: 95%;
+  white-space: nowrap;
+  font-size: 12px;
+  letter-spacing: .06em;
+  color: var(--ink);
+  background: rgba(255,250,235,.92);
+  padding: 4px 10px;
+  border-radius: 12px;
+  pointer-events: none;
 }
 
 /* On/off icon swap is driven by data attributes set by the game. */
@@ -362,20 +379,7 @@ svg { display: block; }
     calc(env(safe-area-inset-right, 0px) + 24px)
     calc(env(safe-area-inset-bottom, 0px) + clamp(30px, 7.5vh, 68px))
     calc(env(safe-area-inset-left, 0px) + 24px);
-  /* Soft top/bottom scrims only; the middle stays fully transparent for the 3D scene. */
-  background: linear-gradient(
-    180deg,
-    rgba(242, 237, 227, .97) 0%,
-    rgba(242, 237, 227, .9) 5%,
-    rgba(242, 237, 227, .5) 14%,
-    rgba(242, 237, 227, .16) 23%,
-    rgba(242, 237, 227, 0) 31%,
-    rgba(242, 237, 227, 0) 73%,
-    rgba(242, 237, 227, .16) 82%,
-    rgba(242, 237, 227, .5) 90%,
-    rgba(242, 237, 227, .9) 96%,
-    rgba(242, 237, 227, .97) 100%
-  );
+  background: transparent;
 }
 
 .screen--start.is-open { pointer-events: none; }
@@ -391,7 +395,7 @@ svg { display: block; }
 
 .start-title {
   font-family: var(--font-display);
-  font-size: clamp(72px, 20vw, 150px);
+  font-size: clamp(60px, min(17vw, 10vh), 104px);
   font-weight: 500;
   line-height: 1.02;
   letter-spacing: .14em;
@@ -402,7 +406,7 @@ svg { display: block; }
 }
 
 .start-caption {
-  margin-top: clamp(12px, 2.1vh, 20px);
+  margin-top: clamp(9px, 1.6vh, 16px);
   margin-right: -.46em;
   font-family: var(--font-ui);
   font-size: clamp(9.5px, 1vw, 11px);
@@ -476,12 +480,12 @@ svg { display: block; }
     calc(env(safe-area-inset-left, 0px) + 20px);
   background: radial-gradient(
     120% 100% at 50% 42%,
-    rgba(248, 244, 236, .86) 0%,
-    rgba(242, 237, 227, .82) 54%,
-    rgba(235, 228, 216, .88) 100%
+    rgba(255, 244, 222, .81) 0%,
+    rgba(249, 236, 224, .78) 54%,
+    rgba(239, 220, 215, .83) 100%
   );
-  -webkit-backdrop-filter: blur(38px) saturate(.82);
-  backdrop-filter: blur(38px) saturate(.82);
+  -webkit-backdrop-filter: blur(14px) saturate(.92);
+  backdrop-filter: blur(14px) saturate(.92);
 }
 
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
@@ -747,7 +751,7 @@ svg { display: block; }
 
 /* ---------- Very narrow portrait: keep type from crowding ---------- */
 @media (max-width: 340px) and (orientation: portrait) {
-  .start-title { font-size: clamp(64px, 21vw, 76px); }
+  .start-title { font-size: clamp(48px, 16vw, 62px); }
   .start-caption { letter-spacing: .36em; margin-right: -.36em; }
   .btn--ghost { padding: 0 10px; letter-spacing: .12em; }
 }
@@ -1065,7 +1069,7 @@ svg { display: block; }
 }
 
 .board-input[aria-invalid="true"] { border-color: #8E3526; }
-.board-input:disabled { opacity: .58; }
+.board-input:disabled { opacity: .78; }
 
 .board-submit {
   min-width: 94px;

@@ -409,13 +409,13 @@ function checkDom(label, s, d, opts = {}) {
   }
   // Trophy entries are icon + CSS-generated visible label (so poster/gameover
   // innerText stays the minimal set); accessible names carry the meaning.
-  const assistOn = !!(s.assist && s.assist.enabled);
-  eq(`${label}: assist toggle accessible state matches state (default off)`, {
+  const assistOn = s.assist.enabled;
+  const assistLabel = { auto: "远跳辅助，切换为全程辅助", full: "全程辅助，点击关闭", off: "辅助已关，开启远跳辅助" }[s.assist.mode];
+  eq(`${label}: assist toggle accessible state matches state (default auto)`, {
     present: d.assist.present, pressed: d.assist.pressed, dataAssist: d.assist.state, label: d.assist.label, title: d.assist.title,
   }, {
-    present: true, pressed: String(assistOn), dataAssist: String(assistOn),
-    label: assistOn ? "关闭辅助抛物线" : "开启辅助抛物线",
-    title: assistOn ? "辅助抛物线：开" : "辅助抛物线：关",
+    present: true, pressed: s.assist.mode === "auto" ? "mixed" : String(assistOn), dataAssist: String(assistOn),
+    label: assistLabel, title: assistLabel,
   });
   const joinDone = !!s.board.submitted;
   eq(`${label}: leaderboard entry accessible names + generated labels`, {
@@ -2521,6 +2521,9 @@ async function scenarioResize() {
   check("resize → 320x568: canvas backing updated", d.canvas.w === 320 && d.canvas.h === 568, d.canvas);
   cameraSanity("resize → 320x568", s, { width: 320, height: 568 }, { x: 16, y: 30 });
   check("resize → 320x568: no horizontal overflow", d.viewport.scrollW <= 321, d.viewport);
+  const small = await canvasInfo(page);
+  warmPaperCheck("resize → 320x568", small);
+  eq("resize: no WebGL errors", await page.evaluate(() => window.__jumpScene.renderer.getContext().getError()), 0);
   await shot(page, "26-resize-small-idle.png", 150);
   saveState("27-resize-small.json", { state: s, dom: d });
 }
@@ -3413,7 +3416,7 @@ async function scenarioTouchAssist() {
   let d = await dom(page);
   await checkDom("v7 menu", s, d);
   eq("v7 menu: copy still the minimal poster set", d.innerText, "跳一跳 JUMP · JUMP 开始");
-  eq("v7 assist: defaults OFF (no stored setting, aria-pressed=false, quiet icon)", { enabled: s.assist.enabled, pressed: d.assist.pressed, state: d.assist.state, label: d.assist.label, title: d.assist.title, store: await page.evaluate(() => localStorage.getItem("jumpjump.assist.v1")) }, { enabled: false, pressed: "false", state: "false", label: "开启辅助抛物线", title: "辅助抛物线：关", store: null });
+  eq("assist: defaults to auto with no stored setting", { enabled: s.assist.enabled, pressed: d.assist.pressed, state: d.assist.state, label: d.assist.label, title: d.assist.title, store: await page.evaluate(() => localStorage.getItem("jumpjump.assist.v1")) }, { enabled: true, pressed: "mixed", state: "true", label: "远跳辅助，切换为全程辅助", title: "远跳辅助，切换为全程辅助", store: null });
   check("v7 assist: hidden HUD still has all four controls (assist 44px, not in innerText)", d.assist.present === true && d.innerText.indexOf("辅助") === -1, { present: d.assist.present });
 
   // ---- selection / callout / drag guards: computed styles + synthetic events ----
@@ -3452,8 +3455,8 @@ async function scenarioTouchAssist() {
   await sleep(page, 190);
   s = await state(page);
   d = await dom(page);
-  eq("v7 assist toggle ON: idle, no charge, aria/data/title/store updated", { enabled: s.assist.enabled, visible: s.assist.visible, mode: s.mode, charging: s.charge.active, pressed: d.assist.pressed, state: d.assist.state, label: d.assist.label, title: d.assist.title, store: await page.evaluate(() => localStorage.getItem("jumpjump.assist.v1")) }, { enabled: true, visible: false, mode: "idle", charging: false, pressed: "true", state: "true", label: "关闭辅助抛物线", title: "辅助抛物线：开", store: "1" });
-  check("v7 assist ON: icon turns old-gold at full opacity (state visible without text)", d.assist.color === "rgb(126, 94, 46)" && d.assist.opacity > 0.9, { color: d.assist.color, opacity: d.assist.opacity });
+  eq("v7 assist toggle ON: idle, no charge, aria/data/title/store updated", { enabled: s.assist.enabled, visible: s.assist.visible, mode: s.mode, charging: s.charge.active, pressed: d.assist.pressed, state: d.assist.state, label: d.assist.label, title: d.assist.title, store: await page.evaluate(() => localStorage.getItem("jumpjump.assist.v1")) }, { enabled: true, visible: false, mode: "idle", charging: false, pressed: "true", state: "true", label: "全程辅助，点击关闭", title: "全程辅助，点击关闭", store: "1" });
+  check("v7 assist ON: icon turns blue at full opacity (state visible without text)", d.assist.color === "rgb(36, 69, 97)" && d.assist.opacity > 0.9, { color: d.assist.color, opacity: d.assist.opacity });
   await checkDom("v7 idle assist on", s, d);
 
   // short charge (<110ms): short hop predicted, no arc
@@ -3486,6 +3489,13 @@ async function scenarioTouchAssist() {
   check("v7 assist arc: a real curve (midpoint above chord), ends at the landing reticle, all samples inside viewport", apMid.y < chordY - 8 && Math.hypot(ap[ap.length - 1].x - s.assist.end.x, ap[ap.length - 1].y - s.assist.end.y) < 2 && ap.every((p) => p.x >= 2 && p.x <= vp.width - 2 && p.y >= 2 && p.y <= vp.height - 2), { mid: apMid, chordY, end: s.assist.end, minX: Math.min(...ap.map((p) => p.x)), maxX: Math.max(...ap.map((p) => p.x)), minY: Math.min(...ap.map((p) => p.y)), maxY: Math.max(...ap.map((p) => p.y)) });
   await checkDom("v7 charging assist on", s, d);
   await shot(page, "assist-ontarget.png", 60);
+  const ring = await page.evaluate(() => {
+    const scene = window.__jumpScene;
+    const ring = scene.landingRing(scene.lastFrame.assist.end);
+    const span = k => Math.max(...ring.map(p=>p[k])) - Math.min(...ring.map(p=>p[k]));
+    return { w: span("x"), h: span("y") };
+  });
+  check("landing ring projects onto the horizontal plane", ring.w > 15 && ring.h / ring.w > .4 && ring.h / ring.w < .8, ring);
   const preLanding = s.assist;
   await touchEnd();
   await adv(page, 1200);
@@ -3508,7 +3518,7 @@ async function scenarioTouchAssist() {
   await adv(page, musicHold);
   await sleep(page, 40);
   s = await state(page);
-  check("v7 assist over the dark music block: visible gold arc + on-target reticle", s.assist.visible === true && s.assist.onTarget === true && s.assist.pointCount === 17, { hold: s.charge.holdMs, onTarget: s.assist.onTarget, targetSpecial: s.target.special });
+  check("v7 assist over the dark music block: visible teal arc + on-target reticle", s.assist.visible === true && s.assist.onTarget === true && s.assist.pointCount === 17, { hold: s.charge.holdMs, onTarget: s.assist.onTarget, targetSpecial: s.target.special });
   await shot(page, "assist-music.png", 60);
   await checkDom("v7 charging over music block", s, await dom(page));
   await touchEnd();
@@ -3564,7 +3574,7 @@ async function scenarioTouchAssist() {
   await sleep(page, 190);
   s = await state(page);
   d = await dom(page);
-  eq("v7 assist toggle OFF: store '0', aria/data back to off, gold removed", { enabled: s.assist.enabled, pressed: d.assist.pressed, state: d.assist.state, label: d.assist.label, store: await page.evaluate(() => localStorage.getItem("jumpjump.assist.v1")), color: d.assist.color }, { enabled: false, pressed: "false", state: "false", label: "开启辅助抛物线", store: "0", color: "rgb(30, 31, 34)" });
+  eq("v7 assist toggle OFF: store '0', aria/data back to off, slashed eye", { enabled: s.assist.enabled, pressed: d.assist.pressed, state: d.assist.state, label: d.assist.label, store: await page.evaluate(() => localStorage.getItem("jumpjump.assist.v1")), color: d.assist.color }, { enabled: false, pressed: "false", state: "false", label: "辅助已关，开启远跳辅助", store: "0", color: "rgb(38, 55, 80)" });
   await touchStart(pt.x, pt.y);
   await adv(page, 75);
   await sleep(page, 30);
@@ -3573,8 +3583,12 @@ async function scenarioTouchAssist() {
   await touchEnd();
   await adv(page, 420);
   await sleep(page, 220);
-  await checkDom("v7 idle assist off again", await state(page), await dom(page));
-  note("v7 touch/assist: long-press selection guards verified via computed user-select:none + prevented selectstart/contextmenu/dragstart/touchstart; real CDP touch held 700ms+ still charged; assist default off, toggled via 4th HUD icon, persisted; arc math matches jump; landing on target at predicted point; hidden <110ms short-hop, on gameover, and when off; works over dark music block; miss reticle shown on overcharge");
+  await checkDom("idle assist off again", await state(page), await dom(page));
+  check("off shows a slashed eye", await page.isVisible(".eye-off") && !await page.isVisible(".eye-on"));
+  await page.tap("#btn-assist");
+  eq("off cycles to auto", (await state(page)).assist.mode, "auto");
+  check("automatic eye has a star", await page.isVisible(".eye-auto") && !await page.isVisible(".eye-off"));
+  note("v7 touch/assist: long-press selection guards verified via computed user-select:none + prevented selectstart/contextmenu/dragstart/touchstart; real CDP touch held 700ms+ still charged; assist defaults to auto, toggled via eye icon, persisted; arc math matches jump; landing on target at predicted point; hidden <110ms short-hop, on gameover, and when off; works over dark music block; miss reticle shown on overcharge");
   await page.context().close();
 }
 
@@ -3617,7 +3631,18 @@ async function scenarioCameraDistance() {
     }
     await page.mouse.move(pt.x, pt.y);
     await page.mouse.down();
-    await adv(page, t.holdMs.ideal);
+    if (t.holdMs.ideal > 365) {
+      await adv(page, 320);
+      check("auto hides preview before threshold", !(await state(page)).assist.visible);
+      await adv(page, 40);
+      const far = t.holdMs.ideal >= (180 - 38) * 4.2;
+      eq("auto only shows for a long jump", (await state(page)).assist.visible, far);
+      await adv(page, t.holdMs.ideal - 360);
+      if (far && !seenShot.automatic) {
+        seenShot.automatic = true;
+        await shot(page, "auto-far.png", 40);
+      }
+    } else await adv(page, t.holdMs.ideal);
     await page.mouse.up();
     await adv(page, 1200);
     await sleep(page, 80);
@@ -3675,7 +3700,7 @@ async function scenarioAssistLayouts() {
     await page.click("#btn-assist");
     await sleep(page, 180);
     s = await state(page);
-    check(`${name}: assist ON via 4th icon at idle, no charge started`, s.assist.enabled === true && s.charge.active === false && s.mode === "idle", { enabled: s.assist.enabled, mode: s.mode });
+    check(`${name}: assist ON via eye icon at idle, no charge started`, s.assist.enabled === true && s.charge.active === false && s.mode === "idle", { enabled: s.assist.enabled, mode: s.mode });
     const ideal = s.target.holdMs.ideal;
     await page.mouse.move(pt.x, pt.y);
     await page.mouse.down();

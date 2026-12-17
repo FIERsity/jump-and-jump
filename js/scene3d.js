@@ -1,15 +1,11 @@
 /*!
- * 跳一跳 — v2 WebGL still-life renderer.
- *
- * A quiet paper studio: warm cyclorama floor, soft daylight shadows,
- * matte-ceramic blocks, a lacquered pawn. Built on the prebundled global
- * THREE (vendor/three.bundle.js) and the sculpted assets in js/models.js.
+ * 跳一跳 — minimal 3D platforms and a porcelain pawn.
  *
  * Public API (window.JumpScene):
  *   new JumpScene(canvas)
  *   resize(width, height, dpr)
  *   update(frame, dt)   // camera, effects, transient animation (game clock)
- *   render(frame)       // WebGL + 2D overlay (floats, sparkles, grain, vignette)
+ *   render(frame)       // WebGL + 2D overlay (floats, sparkles, assist)
  *   project(gx, gy, y)  // game world → CSS px (y = world height in 3D units)
  *   triggerLanding({ x, y, r, perfect, special, gain, tag, topY })
  *   triggerHop({ x, y, r, topY })
@@ -60,7 +56,6 @@
   const FOV = 24;
   const PAWN_SCALE = 1.14;
   const PAPER = 0xf2ede3;
-  const INK = 0x1e1f22;
   const FONT_SERIF =
     '"Songti SC", "STSong", "Noto Serif SC", "Source Han Serif SC", "SimSun", serif';
   const FONT_SANS =
@@ -91,19 +86,6 @@
   const CAM_RIGHT = new T.Vector3().crossVectors(CAM_FORWARD, new T.Vector3(0, 1, 0)).normalize();
   const CAM_UP = new T.Vector3().crossVectors(CAM_RIGHT, CAM_FORWARD).normalize();
 
-  const THEME_FALLBACK = {
-    coral: '#D57C63',
-    mustard: '#E4BF68',
-    sage: '#9DB29B',
-    sky: '#8AA7BF',
-    lilac: '#A98FA8',
-    teal: '#7FA9A3',
-    rose: '#D9A0A3',
-    cream: '#E8DDC7',
-    music: '#2F3A4C',
-    sun: '#E0AE54',
-  };
-
   function topOf(p) {
     return p && typeof p.topY === 'number' ? p.topY : BLOCK_TOP;
   }
@@ -115,167 +97,6 @@
       x: (0.625 * gx + 0.8333 * gy) * KM,
       z: (-0.625 * gx + 0.8333 * gy) * KM,
     };
-  }
-
-  function mulberry32(seed) {
-    let a = seed >>> 0;
-    return () => {
-      a |= 0;
-      a = (a + 0x6d2b79f5) | 0;
-      let t = Math.imul(a ^ (a >>> 15), 1 | a);
-      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-    };
-  }
-
-  /* ------------------------------------------------------------------ */
-  /*  Fallback assets (only used if js/models.js failed to load)         */
-  /* ------------------------------------------------------------------ */
-
-  function makeFallbackModels() {
-    const geoCache = new Map();
-    const matCache = new Map();
-
-    function mat(theme) {
-      if (!matCache.has(theme)) {
-        const color = new T.Color(THEME_FALLBACK[theme] || '#D57C63');
-        matCache.set(
-          theme,
-          new T.MeshPhysicalMaterial({
-            color,
-            roughness: 0.62,
-            metalness: 0,
-            clearcoat: 0.12,
-            clearcoatRoughness: 0.65,
-            envMapIntensity: 0.6,
-          })
-        );
-      }
-      return matCache.get(theme);
-    }
-
-    function boxGeo(s) {
-      const key = `box-${s.toFixed(2)}`;
-      if (!geoCache.has(key)) {
-        geoCache.set(key, new T.RoundedBoxGeometry(s * 2, BLOCK_TOP, s * 2, 5, 0.12));
-      }
-      return geoCache.get(key);
-    }
-
-    function cylGeo(s) {
-      const key = `cyl-${s.toFixed(2)}`;
-      if (!geoCache.has(key)) {
-        geoCache.set(key, new T.CylinderGeometry(s, s, BLOCK_TOP, 48, 1, false));
-      }
-      return geoCache.get(key);
-    }
-
-    return {
-      BLOCK_HEIGHT: BLOCK_TOP,
-      PAWN_HEIGHT: 1.62,
-      createBlock(_T, { shape, r, theme }) {
-        const s = r * 0.022;
-        const g = new T.Group();
-        const m = new T.Mesh(shape === 'cylinder' ? cylGeo(s) : boxGeo(s), mat(theme));
-        m.position.y = -BLOCK_TOP / 2;
-        m.castShadow = true;
-        m.receiveShadow = true;
-        g.add(m);
-        return g;
-      },
-      createPawn() {
-        const g = new T.Group();
-        const pts = [
-          new T.Vector2(0.001, 0),
-          new T.Vector2(0.44, 0),
-          new T.Vector2(0.45, 0.06),
-          new T.Vector2(0.38, 0.15),
-          new T.Vector2(0.3, 0.35),
-          new T.Vector2(0.24, 0.7),
-          new T.Vector2(0.2, 0.95),
-          new T.Vector2(0.22, 1.02),
-          new T.Vector2(0.15, 1.08),
-          new T.Vector2(0.13, 1.14),
-          new T.Vector2(0.2, 1.24),
-          new T.Vector2(0.3, 1.32),
-          new T.Vector2(0.34, 1.42),
-          new T.Vector2(0.34, 1.54),
-          new T.Vector2(0.24, 1.66),
-          new T.Vector2(0.001, 1.7),
-        ];
-        const m = new T.Mesh(
-          new T.LatheGeometry(pts, 56),
-          new T.MeshPhysicalMaterial({
-            color: 0x1c1c20,
-            roughness: 0.26,
-            metalness: 0.1,
-            clearcoat: 0.9,
-            clearcoatRoughness: 0.16,
-            envMapIntensity: 1.1,
-          })
-        );
-        m.castShadow = true;
-        m.receiveShadow = true;
-        g.add(m);
-        return g;
-      },
-    };
-  }
-
-  /* ------------------------------------------------------------------ */
-  /*  Textures                                                            */
-  /* ------------------------------------------------------------------ */
-
-  function makePaperTexture(maxAniso) {
-    const size = 512;
-    const c = document.createElement('canvas');
-    c.width = c.height = size;
-    const g = c.getContext('2d');
-    g.fillStyle = '#f2ede2';
-    g.fillRect(0, 0, size, size);
-
-    // Soft warm/cool mottling — subtle, like uncoated paper.
-    const rng = mulberry32(9182);
-    for (let i = 0; i < 42; i++) {
-      const x = rng() * size;
-      const y = rng() * size;
-      const r = 40 + rng() * 110;
-      const warm = rng() > 0.45;
-      const grad = g.createRadialGradient(x, y, 0, x, y, r);
-      grad.addColorStop(0, warm ? 'rgba(255,248,232,0.2)' : 'rgba(214,201,176,0.14)');
-      grad.addColorStop(1, 'rgba(255,255,255,0)');
-      g.fillStyle = grad;
-      g.fillRect(x - r, y - r, r * 2, r * 2);
-    }
-
-    // Fine paper fibers / grain.
-    for (let i = 0; i < 9000; i++) {
-      const x = rng() * size;
-      const y = rng() * size;
-      const a = 0.015 + rng() * 0.045;
-      g.fillStyle = rng() > 0.5 ? `rgba(120,104,78,${a})` : `rgba(255,252,245,${a * 1.6})`;
-      const w = 0.6 + rng() * 1.4;
-      g.fillRect(x, y, w, w);
-    }
-    for (let i = 0; i < 60; i++) {
-      const x = rng() * size;
-      const y = rng() * size;
-      const len = 8 + rng() * 26;
-      const a = rng() * Math.PI;
-      g.strokeStyle = `rgba(255,252,244,${0.05 + rng() * 0.08})`;
-      g.lineWidth = 0.6 + rng() * 0.7;
-      g.beginPath();
-      g.moveTo(x, y);
-      g.lineTo(x + Math.cos(a) * len, y + Math.sin(a) * len);
-      g.stroke();
-    }
-
-    const tex = new T.CanvasTexture(c);
-    tex.wrapS = tex.wrapT = T.RepeatWrapping;
-    tex.repeat.set(20, 20);
-    tex.colorSpace = T.SRGBColorSpace;
-    tex.anisotropy = maxAniso || 4;
-    return tex;
   }
 
   function makeBlobTexture() {
@@ -309,29 +130,6 @@
     return new T.CanvasTexture(c);
   }
 
-  function makeGrainCanvas() {
-    const size = 160;
-    const c = document.createElement('canvas');
-    c.width = c.height = size;
-    const g = c.getContext('2d');
-    const img = g.createImageData(size, size);
-    const rng = mulberry32(4242);
-    for (let i = 0; i < img.data.length; i += 4) {
-      const v = rng();
-      const dark = v < 0.5;
-      img.data[i] = dark ? 52 : 255;
-      img.data[i + 1] = dark ? 43 : 250;
-      img.data[i + 2] = dark ? 30 : 240;
-      img.data[i + 3] = Math.floor(Math.abs(v - 0.5) * 2 * 78 * rng());
-    }
-    g.putImageData(img, 0, 0);
-    return c;
-  }
-
-  /* ------------------------------------------------------------------ */
-  /*  Scene                                                               */
-  /* ------------------------------------------------------------------ */
-
   class JumpScene {
     constructor(canvas) {
       this.canvas = canvas;
@@ -343,13 +141,13 @@
       this.mode = 'menu';
       this.snapNext = true;
       this.cam = { focus: new T.Vector3(), dist: 12, ready: false };
-      this.entries = new Map(); // platform object → { group, blob, shadowScale }
+      this.entries = new Map();
       this.rings = [];
       this.flashes = [];
       this.floats = [];
       this.particles = [];
       this.shake = { t: 0, dur: 0, amp: 0 };
-      this.grainPattern = null;
+      this.overlayDirty = false;
       this.lastFrame = null;
 
       let renderer;
@@ -369,111 +167,35 @@
       this.renderer = renderer;
       renderer.setClearColor(PAPER, 1);
       renderer.outputColorSpace = T.SRGBColorSpace;
-      renderer.toneMapping = T.ACESFilmicToneMapping;
-      renderer.toneMappingExposure = 0.95;
-      renderer.shadowMap.enabled = true;
-      renderer.shadowMap.type = T.PCFSoftShadowMap;
-      this.maxAniso = renderer.capabilities.getMaxAnisotropy();
-
       this.scene = new T.Scene();
-      this.scene.background = new T.Color(PAPER);
-      // No fog: the fitted camera sits far back for portrait framing, and the
-      // paper floor already fades softly into the matching background.
-      this.scene.fog = null;
-
+      // A viewport-independent gradient, allocated once. No full-size
+      // backdrop texture to rebuild when the device changes orientation.
+      const paper = document.createElement('canvas');
+      paper.width = 2;
+      paper.height = 256;
+      const ctx = paper.getContext('2d');
+      const wash = ctx.createLinearGradient(0, 0, 0, paper.height);
+      wash.addColorStop(0, '#f6f0e7');
+      wash.addColorStop(.52, '#faece0');
+      wash.addColorStop(1, '#efdcd7');
+      ctx.fillStyle = wash;
+      ctx.fillRect(0, 0, paper.width, paper.height);
+      this.scene.background = new T.CanvasTexture(paper);
+      this.scene.background.colorSpace = T.SRGBColorSpace;
       this.camera = new T.PerspectiveCamera(FOV, 1, 0.5, 220);
       this.camera.position.copy(CAM_DIR).multiplyScalar(14);
 
-      // ---- Environment: soft studio reflections -------------------------
-      try {
-        const pmrem = new T.PMREMGenerator(renderer);
-        const envScene = new T.RoomEnvironment();
-        const rt = pmrem.fromScene(envScene, 0.045);
-        this.envRT = rt;
-        this.scene.environment = rt.texture;
-        this.scene.environmentIntensity = 0.30;
-        if (envScene.dispose) envScene.dispose();
-        pmrem.dispose();
-      } catch (err) {
-        /* environment is a bonus; lights still carry the scene */
-      }
-
-      // ---- Lights -------------------------------------------------------
-      this.hemi = new T.HemisphereLight(0xfff8ec, 0xb7ab97, 0.2);
-      this.scene.add(this.hemi);
-
-      this.keyLight = new T.DirectionalLight(0xfff1dc, 2.0);
-      this.keyLight.castShadow = true;
-      this.keyLight.shadow.mapSize.set(2048, 2048);
-      this.keyLight.shadow.camera.left = -6.5;
-      this.keyLight.shadow.camera.right = 6.5;
-      this.keyLight.shadow.camera.top = 6.5;
-      this.keyLight.shadow.camera.bottom = -6.5;
-      this.keyLight.shadow.camera.near = 0.5;
-      this.keyLight.shadow.camera.far = 32;
-      this.keyLight.shadow.bias = -0.00035;
-      this.keyLight.shadow.normalBias = 0.022;
-      this.keyLight.shadow.radius = 5;
-      this.keyLight.shadow.blurSamples = 12;
-      this.keyOffset = new T.Vector3(-4.6, 9.4, 4.4);
-      this.scene.add(this.keyLight, this.keyLight.target);
-
-      this.fillLight = new T.DirectionalLight(0xd9e5ec, 0.4);
-      this.fillOffset = new T.Vector3(5.6, 3.2, 2.2);
-      this.scene.add(this.fillLight, this.fillLight.target);
-
-      this.rimLight = new T.DirectionalLight(0xffe2c4, 0.7);
-      this.rimOffset = new T.Vector3(-2.6, 3.6, -5.4);
-      this.scene.add(this.rimLight, this.rimLight.target);
-
-      // ---- Textures / shared materials ----------------------------------
+      // The pawn is lit dynamically. Blocks use precomputed face colours.
+      this.scene.add(new T.HemisphereLight(0xfff4ee, 0xb79ac9, 2.35));
+      const sun = new T.DirectionalLight(0xfff5dc, 2.4);
+      sun.position.set(-3, 5, 4);
+      this.scene.add(sun);
       this.blobTex = makeBlobTexture();
       this.glowTex = makeGlowTexture();
-      this.grainCanvas = makeGrainCanvas();
-      this.paperColor = new T.Color(PAPER);
-
-      // ---- Paper floor ---------------------------------------------------
-      const paperTex = makePaperTexture(this.maxAniso);
-      const floorMat = new T.MeshStandardMaterial({
-        color: 0xffffff,
-        map: paperTex,
-        roughness: 0.95,
-        metalness: 0,
-        envMapIntensity: 0.25,
-      });
-      this.floor = new T.Mesh(new T.PlaneGeometry(400, 400), floorMat);
-      this.floor.rotation.x = -Math.PI / 2;
-      this.floor.position.y = 0;
-      this.floor.receiveShadow = true;
-      this.scene.add(this.floor);
-
-      // A very soft light pool under the action: keeps the centre warm and
-      // lets the paper fall away toward the edges.
-      const poolTex = makeGlowTexture();
-      const poolMat = new T.MeshBasicMaterial({
-        map: poolTex,
-        color: 0xfff4de,
-        transparent: true,
-        opacity: 0.04,
-        depthWrite: false,
-        blending: T.AdditiveBlending,
-        toneMapped: false,
-      });
-      this.pool = new T.Mesh(new T.PlaneGeometry(16, 16), poolMat);
-      this.pool.rotation.x = -Math.PI / 2;
-      this.pool.position.y = 0.01;
-      this.pool.renderOrder = 0;
-      this.scene.add(this.pool);
 
       // ---- Models --------------------------------------------------------
-      this.models = window.JumpModels || makeFallbackModels();
+      this.models = window.JumpModels;
       this.pawn = this.models.createPawn(T);
-      this.pawn.traverse((o) => {
-        if (o.isMesh) {
-          o.castShadow = true;
-          o.receiveShadow = true;
-        }
-      });
       this.scene.add(this.pawn);
 
       // Grounding blob under the pawn (on top of the current block).
@@ -492,7 +214,7 @@
       this.pawnBlob.renderOrder = 4;
       this.scene.add(this.pawnBlob);
 
-      // ---- 2D overlay (grain, vignette, floats, notes, sparkles) ---------
+      // ---- 2D overlay (assist, floats, notes, sparkles) ---------
       this.overlay = document.createElement('canvas');
       this.overlay.setAttribute('aria-hidden', 'true');
       Object.assign(this.overlay.style, {
@@ -510,7 +232,6 @@
       this._tmpV = new T.Vector3();
       this._tmpV2 = new T.Vector3();
 
-      this.resize(window.innerWidth || 390, window.innerHeight || 844, window.devicePixelRatio || 1);
     }
 
     failMessage() {
@@ -518,9 +239,11 @@
     }
 
     resize(W, H, dpr) {
+      if (W === this.W && H === this.H && dpr === this.requestedDpr) return;
+      this.requestedDpr = dpr;
       this.W = Math.max(1, W);
       this.H = Math.max(1, H);
-      this.dpr = clamp(dpr || 1, 1, 2.5);
+      this.dpr = Math.min(clamp(dpr || 1, 1, 2), Math.sqrt(3200000 / (this.W * this.H)));
       if (this.failed || !this.renderer) return;
       this.renderer.setPixelRatio(this.dpr);
       this.renderer.setSize(this.W, this.H, false);
@@ -531,7 +254,6 @@
       this.overlay.height = Math.round(this.H * this.dpr);
       this.octx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
 
-      this.grainPattern = this.octx.createPattern(this.grainCanvas, 'repeat');
       this.snapNext = true;
     }
 
@@ -689,14 +411,14 @@
         }
       }
       const padW = menu ? 1.34 : falling ? 1.42 : 1.2 - 0.15 * farness;
-      const padH = menu ? 1.52 : falling ? 1.36 : 1.22 - 0.19 * farness;
+      const padH = menu ? 1.80 : falling ? 1.36 : 1.22 - 0.19 * farness;
       const distW = (halfW * padW) / (tan * aspect);
       const distH = (halfH * padH) / tan;
       let dist = Math.max(distW, distH) + (menu || falling ? 2.6 : 2.6 - 1.0 * farness);
       dist = clamp(dist, 7.5, 105);
 
       // Desired vertical centre of the still life (CSS px fraction).
-      const centerY = menu ? 0.525 : 0.545;
+      const centerY = menu ? 0.50 : 0.545;
       const visH = 2 * dist * tan;
       const upShift = (centerY - 0.5) * visH;
 
@@ -748,46 +470,6 @@
       );
       this.camera.updateMatrixWorld();
 
-      // Lights follow the action so shadow maps stay crisp and centred.
-      const f = this.cam.focus;
-      this.keyLight.position.copy(f).add(this.keyOffset);
-      this.keyLight.target.position.copy(f);
-      this.keyLight.target.updateMatrixWorld();
-      this.fillLight.position.copy(f).add(this.fillOffset);
-      this.fillLight.target.position.copy(f);
-      this.fillLight.target.updateMatrixWorld();
-      this.rimLight.position.copy(f).add(this.rimOffset);
-      this.rimLight.target.position.copy(f);
-      this.rimLight.target.updateMatrixWorld();
-      this.pool.position.set(f.x, 0.008, f.z);
-      // The paper floor is a 400×400 plane tiled every 20 units; follow the
-      // action in 20-unit steps so long runs never see the edge of the set
-      // and the grain stays anchored to world space.
-      this.floor.position.x = Math.round(f.x / 20) * 20;
-      this.floor.position.z = Math.round(f.z / 20) * 20;
-
-      // Keep the shadow frustum around the current + target pair.
-      const cur = frame.platforms[frame.currentIndex];
-      const tgt = frame.platforms[frame.targetIndex];
-      if (cur && tgt) {
-        const a = mapGame(cur.x, cur.y);
-        const b = mapGame(tgt.x, tgt.y);
-        const mx = (a.x + b.x) / 2;
-        const mz = (a.z + b.z) / 2;
-        const half = clamp(Math.hypot(a.x - b.x, a.z - b.z) * 0.75 + 2.6, 4.2, 12);
-        const sc = this.keyLight.shadow.camera;
-        sc.left = -half;
-        sc.right = half;
-        sc.top = half;
-        sc.bottom = -half;
-        sc.updateProjectionMatrix();
-      }
-    }
-
-    _lightFor(frame, dt) {
-      // key / fill / rim follow focus (done in _updateCamera)
-      void frame;
-      void dt;
     }
 
     /* ---------------- Projection --------------------------------------- */
@@ -808,7 +490,9 @@
       const live = new Set(frame.platforms);
       for (const [p, entry] of this.entries) {
         if (!live.has(p)) {
-          this.scene.remove(entry.group, entry.blob);
+          this.scene.remove(entry.group);
+          entry.group.userData.shadow.geometry.dispose();
+          entry.group.traverse(o => { if (o.isMesh) o.material.dispose(); });
           this.entries.delete(p);
         }
       }
@@ -824,37 +508,21 @@
           height: topY,
         });
         g.position.set(pos.x, topY, pos.z);
-        const mats = [];
-        g.traverse((o) => {
-          if (o.isMesh) {
-            o.castShadow = true;
-            o.receiveShadow = true;
-            if (o.material && !Array.isArray(o.material)) {
-              o.material = o.material.clone();
-              mats.push({ mat: o.material, base: o.material.color.clone() });
-            }
-          }
+        const haze = { value: 0 };
+        g.traverse(o => {
+          if (!o.isMesh) return;
+          // Keep depth writes opaque. Blend old blocks towards the paper colour
+          // after lighting, with one shared uniform per terrace.
+          o.material.onBeforeCompile = shader => {
+            shader.uniforms.haze = haze;
+            shader.fragmentShader = 'uniform float haze;\n' + shader.fragmentShader.replace(
+              '#include <colorspace_fragment>',
+              '#include <colorspace_fragment>\n gl_FragColor.rgb = mix(gl_FragColor.rgb, vec3(.97,.91,.87), haze);'
+            );
+          };
         });
-        const s = p.r * 0.022;
-        const blob = new T.Mesh(
-          new T.PlaneGeometry(1, 1),
-          new T.MeshBasicMaterial({
-            map: this.blobTex,
-            color: 0x241c14,
-            transparent: true,
-            opacity: 0.34,
-            depthWrite: false,
-            toneMapped: false,
-          })
-        );
-        blob.rotation.x = -Math.PI / 2;
-        blob.position.set(pos.x, 0.006, pos.z);
-        blob.scale.set(s * 3.7, s * 3.7, 1);
-        blob.renderOrder = 1;
-        const blobScale = s * 3.7;
-        blob.scale.set(blobScale, blobScale, 1);
-        this.scene.add(g, blob);
-        this.entries.set(p, { group: g, blob, blobScale, mats, fade: 0, baseY: topY });
+        this.scene.add(g);
+        this.entries.set(p, { group: g, haze, fade: 0, baseY: topY });
       }
     }
 
@@ -1128,17 +796,10 @@
         const entry = this.entries.get(p);
         if (!entry) continue;
         const age = frame.currentIndex - i;
-        const target = age > 0 ? Math.min(0.68, 0.2 + 0.16 * (age - 1)) : 0;
+        const target = age > 0 ? 1 : 0;
         entry.fade += (target - entry.fade) * k;
-        const f = entry.fade;
-        if (entry.mats.length) {
-          for (const m of entry.mats) {
-            m.mat.color.copy(m.base).lerp(this.paperColor, f);
-          }
-        }
-        if (entry.blob) {
-          entry.blob.material.opacity = Math.min(entry.blob.material.opacity, 0.34 * (1 - f * 0.55));
-        }
+        entry.haze.value = entry.fade;
+        entry.group.visible = entry.fade < .98;
       }
     }
 
@@ -1233,109 +894,80 @@
     }
 
 
-    /* ---------------- Optional trajectory assist -------------------------
-     * A quiet dotted parabola in the studio's old-gold / graphite palette.
-     * It is fed exact predicted points by game.js (same maths as the jump):
-     * paper-coloured halo + ink-gold dots stay legible over cream, sky, coral
-     * and dark music blocks; the landing reticle is solid old-gold when the
-     * release lands on the target block, dashed coral when it would miss.
-     * Drawn in the 2D overlay, below float text and particles; no animation,
-     * no neon, no text, nothing when the option is off or not charging.
-     * ------------------------------------------------------------------- */
-    _drawAssist(ctx, assist) {
-      const pts = [];
-      for (const p of assist.points) {
-        const sp = this.project(p.x, p.y, p.footY);
-        pts.push(sp);
+    // Project a horizontal world-space circle, including foreshortening and
+    // off-axis perspective. The marker shares the actual target plane.
+    landingRing(end) {
+      const centre = mapGame(end.x, end.y);
+      const ring = [];
+      for (let i = 0; i < 40; i++) {
+        const angle = TAU * i / 40;
+        const v = this._tmpV2.set(centre.x + 0.31 * Math.cos(angle), end.footY,
+          centre.z + 0.31 * Math.sin(angle)).project(this.camera);
+        ring.push({ x: (v.x + 1) * this.W / 2, y: (1 - v.y) * this.H / 2 });
       }
-      if (pts.length < 2) return;
-      const s = clamp(viewScale(this.W, this.H), 0.85, 1.25);
-      const on = !!assist.onTarget;
-      const core = on ? '#7E5E2E' : '#B05B4B';
-      const halo = 'rgba(247, 243, 235, .92)';
-      const n = pts.length;
+      return ring;
+    }
 
+    _drawAssist(ctx, assist) {
+      const pts = assist.points.map(p => this.project(p.x, p.y, p.footY));
+      const end = pts[pts.length - 1];
+      const ring = this.landingRing(assist.end);
+      const on = assist.onTarget;
+      const color = on ? '#116360' : '#a03953';
+      const s = clamp(viewScale(this.W, this.H), 0.86, 1.35);
       ctx.save();
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
-
-      // Dotted arc: slightly larger/stronger near the pawn, tapering toward
-      // the landing point. Halo first so every dot reads on any block colour.
-      // Skip the first two samples: at p=0/0.06 the dots would sit on the
-      // porcelain pawn itself (reading like painted dots). The arc starts
-      // just off the piece and still ends exactly at the predicted foot.
-      for (let i = 2; i < n; i++) {
-        const p = i / (n - 1);
-        const pt = pts[i];
-        const r = (2.15 - 0.95 * p) * s;
-        const a = 0.94 - 0.22 * p;
-
-        ctx.globalAlpha = 0.9;
-        ctx.fillStyle = halo;
+      // Round, tapered beads. Leave the pawn and the landing glyph clear.
+      for (let i = 3; i < pts.length - 1; i++) {
+        const { x, y } = pts[i];
+        if (Math.hypot(end.x - x, end.y - y) < 12 * s) continue;
+        ctx.globalAlpha = Math.min(1, (i - 2) / 4);
         ctx.beginPath();
-        ctx.arc(pt.x, pt.y, r + 1.5 * s, 0, Math.PI * 2);
+        ctx.arc(x, y, (1.25 + i * .055) * s, 0, TAU);
+        ctx.fillStyle = color;
         ctx.fill();
-
-        ctx.globalAlpha = a;
-        ctx.fillStyle = core;
-        ctx.beginPath();
-        ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.strokeStyle = '#fff8de';
+        ctx.lineWidth = 0.9 * s;
+        ctx.stroke();
       }
-
-      // Landing reticle at the exact predicted foot point on the block top.
-      const end = this.project(assist.end.x, assist.end.y, assist.end.footY);
-      const ringR = 8.6 * s;
-      const drawRing = (alpha) => {
-        ctx.save();
-        ctx.globalAlpha = alpha;
-        ctx.strokeStyle = halo;
-        ctx.lineWidth = 4.2 * s;
-        ctx.beginPath();
-        ctx.arc(end.x, end.y, ringR, 0, Math.PI * 2);
+      ctx.globalAlpha = 1;
+      ctx.beginPath();
+      for (const p of ring) ctx.lineTo(p.x, p.y);
+      ctx.closePath();
+      ctx.fillStyle = on ? 'rgba(158,255,219,.33)' : 'rgba(255,171,150,.18)';
+      ctx.fill();
+      if (!on) ctx.setLineDash([4 * s, 4 * s]);
+      const outline = () => {
+        ctx.strokeStyle = '#fff9e2';
+        ctx.lineWidth = 3.6 * s;
         ctx.stroke();
-
-        ctx.strokeStyle = core;
-        ctx.lineWidth = 1.55 * s;
-        if (!on) ctx.setLineDash([3.2 * s, 2.7 * s]);
-        ctx.beginPath();
-        ctx.arc(end.x, end.y, ringR, 0, Math.PI * 2);
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.75 * s;
         ctx.stroke();
-        ctx.restore();
       };
-      drawRing(0.96);
-
-      // Small centre mark: dot when landing, a quiet cross when missing.
-      ctx.save();
-      ctx.globalAlpha = 0.9;
+      outline();
+      ctx.setLineDash([]);
+      ctx.translate(end.x, end.y);
+      ctx.beginPath();
       if (on) {
-        ctx.fillStyle = halo;
-        ctx.beginPath();
-        ctx.arc(end.x, end.y, 3.3 * s, 0, Math.PI * 2);
+        ctx.moveTo(0, -3.8 * s);
+        ctx.lineTo(3 * s, 0);
+        ctx.lineTo(0, 3.8 * s);
+        ctx.lineTo(-3 * s, 0);
+        ctx.closePath();
+        ctx.fillStyle = color;
         ctx.fill();
-        ctx.fillStyle = core;
-        ctx.beginPath();
-        ctx.arc(end.x, end.y, 1.8 * s, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.strokeStyle = '#fff9e2';
+        ctx.lineWidth = s;
+        ctx.stroke();
       } else {
-        ctx.strokeStyle = halo;
-        ctx.lineWidth = 3.4 * s;
-        ctx.beginPath();
-        ctx.moveTo(end.x - 3.4 * s, end.y - 3.4 * s);
-        ctx.lineTo(end.x + 3.4 * s, end.y + 3.4 * s);
-        ctx.moveTo(end.x + 3.4 * s, end.y - 3.4 * s);
-        ctx.lineTo(end.x - 3.4 * s, end.y + 3.4 * s);
-        ctx.stroke();
-        ctx.strokeStyle = core;
-        ctx.lineWidth = 1.35 * s;
-        ctx.beginPath();
-        ctx.moveTo(end.x - 3.4 * s, end.y - 3.4 * s);
-        ctx.lineTo(end.x + 3.4 * s, end.y + 3.4 * s);
-        ctx.moveTo(end.x + 3.4 * s, end.y - 3.4 * s);
-        ctx.lineTo(end.x - 3.4 * s, end.y + 3.4 * s);
-        ctx.stroke();
+        for (const k of [-1, 1]) {
+          ctx.moveTo(-3 * s, k * 3 * s);
+          ctx.lineTo(3 * s, -k * 3 * s);
+        }
+        outline();
       }
-      ctx.restore();
       ctx.restore();
     }
 
@@ -1343,36 +975,11 @@
       const ctx = this.octx;
       const { W, H } = this;
       if (!ctx) return;
+      const active = !!(frame.assist || this.particles.length || this.floats.length);
+      if (!active && !this.overlayDirty) return;
+      this.overlayDirty = active;
       ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
       ctx.clearRect(0, 0, W, H);
-
-      // Paper grain over the render.
-      if (this.grainPattern) {
-        ctx.save();
-        ctx.globalAlpha = 0.045;
-        ctx.fillStyle = this.grainPattern;
-        ctx.fillRect(0, 0, W, H);
-        ctx.restore();
-      }
-
-      // Soft photographic vignette.
-      const vg = ctx.createRadialGradient(W / 2, H * 0.52, Math.min(W, H) * 0.34, W / 2, H * 0.52, Math.max(W, H) * 0.82);
-      vg.addColorStop(0, 'rgba(68,52,30,0)');
-      vg.addColorStop(0.72, 'rgba(68,52,30,0.03)');
-      vg.addColorStop(1, 'rgba(68,52,30,0.11)');
-      ctx.fillStyle = vg;
-      ctx.fillRect(0, 0, W, H);
-
-      // Twinkles around a special target block.
-      const tgt = frame.platforms[frame.targetIndex];
-      if (tgt && tgt.special && frame.mode !== 'menu' && frame.mode !== 'gameover' && frame.mode !== 'falling') {
-        const p = this.project(tgt.x, tgt.y, topOf(tgt) + 0.58);
-        const s = clamp(viewScale(this.W, this.H), 0.85, 1.25);
-        const bob = Math.sin(frame.clock * 1.8) * 3;
-        const c1 = tgt.special === 'music' ? '#E8CD92' : '#FFF4D8';
-        this._star4(ctx, p.x - 44 * s, p.y - 16 + bob, 6.5 * s, c1, 0.85);
-        this._star4(ctx, p.x + 50 * s, p.y - 30 - bob * 0.7, 4.2 * s, c1, 0.62);
-      }
 
       // Optional trajectory assist: only while charging with the option on
       // (frame.assist is null otherwise). Under particles/floats and HUD.
@@ -1432,7 +1039,7 @@
             anchor.x,
             baseY - 15 * vs,
             `600 ${Math.round(14.5 * vs)}px ${FONT_SERIF}`,
-            '#84622B',
+            '#5f3c50',
             alpha
           );
           this._text(
@@ -1486,14 +1093,17 @@
 
       this._syncPlatforms(frame);
 
-      // Platform entrance + special breathing.
+      // Platform entrance and target markers.
       for (const [p, entry] of this.entries) {
         const ap = p.bornAt < 0 ? 1 : easeOutCubic(clamp((frame.clock - p.bornAt) / 0.5, 0, 1));
         const sc = 0.84 + 0.16 * ap;
+        if (!entry.group.visible) continue;
+        const { marker, shadow } = entry.group.userData;
+        shadow.material.opacity = .29 * ap * (1 - entry.fade);
+        shadow.position.y = -(entry.baseY + (1 - ap) * .3) / sc;
+        if (marker) marker.visible = !frame.assist?.onTarget || p !== frame.platforms[frame.targetIndex];
         entry.group.scale.setScalar(sc);
         entry.group.position.y = entry.baseY + (1 - ap) * 0.3;
-        entry.blob.material.opacity = 0.34 * ap * (1 - entry.fade * 0.55);
-        entry.blob.scale.set(entry.blobScale * (0.8 + 0.2 * ap), entry.blobScale * (0.8 + 0.2 * ap), 1);
       }
 
       // Pawn transform.
@@ -1532,10 +1142,11 @@
       const lift = Math.max(0, footY - curTop);
       const airNorm = clamp(lift / 1.4, 0, 1);
       const grounded = frame.mode !== 'falling' && frame.mode !== 'gameover';
-      const blobA = grounded ? 0.34 * (1 - airNorm * 0.85) : 0;
-      this.pawnBlob.position.set(pm.x, curTop + 0.006, pm.z);
+      const onFloor = pl.fallRest === 'flat';
+      const blobA = grounded ? 0.62 * (1 - airNorm) : onFloor ? .32 * Math.max(0, 1 - footY / 1.5) : 0;
+      this.pawnBlob.position.set(pm.x + .13, onFloor ? .01 : curTop + .012, pm.z);
       this.pawnBlob.material.opacity = blobA;
-      const bs = 2.05 * (1 - airNorm * 0.4);
+      const bs = onFloor ? 2.35 : 1.65 * (1 - airNorm * 0.4);
       this.pawnBlob.scale.set(bs, bs, 1);
       this.pawnBlob.visible = blobA > 0.01;
 

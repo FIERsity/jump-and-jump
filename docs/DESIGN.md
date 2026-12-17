@@ -1,13 +1,9 @@
 # 跳一跳 · Design Notes
 
-A quiet, minimal 3D remake of the classic one-button jumping game. This document records the visual direction, the 3D pipeline, the landing/difficulty model, the sound design and how the project is verified.
-
----
-
 ## 1. Design principles
 
-1. **One glance, one number, one button.** In play there is no instruction copy, no logo, no meter, no combo chip, no best-score label. Only a large bare score, three faint icon controls, and the toy-like world. The start screen is a poster: title, still life, one quiet CTA.
-2. **A real object, not a vector illustration.** The world is a Three.js still life — matte ceramic blocks and a lathe-turned lacquer pawn on a warm paper cyclorama, lit like product photography. Nothing is a flat two-tone gradient or a white-rimmed "plastic" vector.
+1. Keep the current position and destination easy to compare. A small dot identifies the centre of an ordinary block. A previous platform fades after landing. There is no scenery behind the board.
+2. Three planes of colour, a soft contact shadow and a brass accent establish depth. Restrict motion to the pawn, the camera and brief landing effects.
 3. **Physics you can feel.** The piece keeps its true landing point; it is not magnetised to the block centre. A jump can end short-on, centre, or far-on, and where it lands changes the next jump. Touching the rim of the top face still counts — only a centre genuinely beyond the edge falls. Distances are grouped into clearly separated short / medium / long bands; late runs add very small blocks; block tops sit at visibly different heights.
 4. **Falls are physical and follow the jump axis.** There are two jump directions (target up-right ↖/↗) and two ways to miss, so there are **four topple quadrants**: an overjump topples forward along the jump direction, a short miss topples backward along the reverse direction. The piece settles lying on the studio floor or, when the gap is too tight, leans on / lands back on the previous block top — never intersecting a block or the floor. The camera fits the whole falling body.
 4. **Hand-feel over tutorials.** Charge feedback is the pawn's squash, the rising tone, and (in 3D) the weight of the piece. No visible charge bar; the same restraint as the original.
@@ -139,59 +135,14 @@ This is a true four-quadrant rule: `tip = +aim` for over, `tip = −aim` for sho
 
 ## 3. 3D pipeline
 
-### 3.1 Engine & camera
-
-- **Three.js r187**, bundled locally into `vendor/three.bundle.js` (IIFE global `THREE`, includes `RoundedBoxGeometry`, `RoomEnvironment` and post-processing add-ons). No CDN at runtime; WebGL2 required.
-- Renderer: antialiased WebGL, ACES Filmic tone mapping, sRGB output, `preserveDrawingBuffer: true` (so test tooling can read the canvas), DPR capped at 2.5.
-- Camera: long-lens perspective, **24° FOV**, **45° azimuth**, **38.5° elevation**, looking at the current/target pair. The camera fits a padding box around both blocks (at their own `topY`), the pawn at its true position and pedestal height, and — while falling — the pawn's real tilted head plus body-radius margin. Follow is `1 − e^(−6.2·dt)` in normal play and `1 − e^(−11·dt)` during a fall; falling padding is 1.42 W / 1.36 H (play 1.2 / 1.22, menu 1.34 / 1.52), max distance 105. Near/far gaps, tall/low pedestals, off-centre landings and the whole toppling body stay framed. Menu framing excludes jump headroom so the still life sits in the poster's clear band between title and CTA.
-
-### 3.2 Studio lighting & floor
-
-- **Environment**: `PMREMGenerator.fromScene(RoomEnvironment)` for soft studio reflections; `environmentIntensity ≈ 0.30`.
-- **Lights**: warm key directional (`#FFF1DC`, intensity ≈ 2.0) from upper-left/front with a 2048² PCFSoft shadow map; cool fill (`#D9E5EC`, ≈ 0.4); warm rim (`#FFE2C4`, ≈ 0.7); hemisphere fill ≈ 0.2. Lights and the shadow frustum follow the current/target pair so shadows stay sharp in long runs.
-- **Floor**: 400×400 matte paper plane tiled every 20 units, following camera focus snapped to 20-unit steps (long runs never see an edge; grain stays anchored to world space). Procedural 512² paper texture: warm base, soft mottling, fine grain and fibres; roughness ≈ 0.95.
-- **Contact shadows**: radial-gradient blob planes under blocks and under the pawn (on the block top) complement real cast shadows. Additive warm pool follows the action.
-- **Overlay**: a 2D canvas above WebGL draws paper grain, a soft vignette, float labels, twinkles, notes and gold flecks; UI sits above both.
-
-### 3.3 Blocks (`js/models.js`)
-
-- **Box**: `RoundedBoxGeometry`, bevel 0.12, 8 bevel segments; footprint half-size `s = r × 0.022`; height `H = topY` per block (0.82–1.82; default 1.15); top at local `y = 0`, body to `y = −H`. The scene places the block group at `y = topY`, so every block stands on the floor.
-- **Cylinder**: lathe profile with rounded top rim and subtle belly, 72 radial segments; same variable height (rim radius clamped by height too); body to `−H`.
-- Geometry is cached per `shape : halfSize : height`; inlays stay at the top face (local `y ≈ 0`), unaffected by body height.
-- **Material**: `MeshPhysicalMaterial` satin ceramic — roughness 0.60–0.70, clearcoat 0.20–0.34, clearcoat roughness 0.38–0.48, sheen, `envMapIntensity 0.88–1.02`, procedural clay bump and mottled roughness maps. Deliberately matte; no white rim strokes.
-- **Palette** (identity → hex):
-  - coral `#C2694F` · mustard `#CFA64D` · sage `#889E82` · sky `#6E90AD` · lilac `#987D9C` · teal `#4E807C` · rose `#C5858A` · cream `#E2D3B5`
-  - music `#2A3342` + brass `#C8A15E` · sun `#D8A13E` + bone `#EADDBD`
-- **Inlays**: regular blocks carry a debossed-looking registration ring + centre dot. Music boxes have a dark medallion, two brass rings and a raised beveled eighth note; sun blocks have a brass ring, eight bone rays and a satin-gold stud. All are geometry, not decals.
-- **Trail**: up to four old blocks remain behind the current block; per-block cloned materials are blended toward the paper colour (`0.20 → 0.68`) so the live pair stays the focus and long runs read as a path fading into the set.
-- **Entrance**: new target blocks scale/rise in over 0.5 s while the camera glides.
-
-### 3.4 Pawn (`js/models.js`)
-
-- Lathe-turned body (72 radial segments, ~16.7k tris): flat-ish weighted foot radius 0.455, fine turned base steps, concave waist, shoulder, collar, exact spherical head radius 0.34 at y 1.28; total height **1.62** (scaled 1.14× in scene for presence).
-- **Material — glazed white porcelain** (replaced the earlier black lacquer): warm ivory-white base `#F1EDE4`, roughness 0.34, clearcoat 1.0, clearcoat roughness 0.085, envMapIntensity 1.12, ior 1.52, sheen 0.55 with warm-white sheen colour, subtle porcelain bump/roughness maps. The deep clearcoat gives the head and shoulder a soft rolled highlight and the environment adds cool/warm bounce; it reads as glazed porcelain, not flat white plastic.
-- **Brass collar**: brushed-brass torus at the shoulder (metalness 0.88, roughness 0.30, env 1.45) — the only metal accent. The old coral chest pin ("orange dot") has been **removed**; there is no coloured dot on the pawn.
-- **Animation**: charge squash (`sx = 1 + 0.24p`, `sy = 1 − 0.34p`), takeoff stretch, flight lean around the camera-forward axis, landing spring, variable-pedestal arc, and a real topple on miss: the pawn pivots around a world horizontal axis toward the fall tip direction (forward for overjumps, sideways for short misses), with the tilted head followed by the camera, real shadow and floor dust. Shadows: real cast shadow on the block/floor + soft contact blob on the current block top that fades with height.
-
-### 3.5 Effects & typography
-
-- Landing rings are real flat ring meshes lying on the block top (at that block's `topY`; gold for perfect/special, ink for normal), plus an additive glow plane; they remain at the true landing point. A miss adds a soft ink ring + dust puff at the fallen pawn's rest point — on the paper floor, or on the previous block's top for a short fall that lands back on it (`topY`).
-- Float labels anchor to the target block's `topY`; special twinkles sit just above each target's own top.
-- 2D overlay particles: gold paper flecks and star sparkles for perfect, an original music note ribbon for the music box, warm tinsel for 流光. Floats are drawn above particles: muted-gold Songti tag (`完美 ×N`, `音乐盒`, `完美 ×N · 流光`) over an ink tabular numeral (`+16`), with a paper halo — no pills or cards.
-- Target special blocks have two gentle gold twinkles; the pointer is never decorated.
-
----
+- The camera looks down at 38.5° from a 45° azimuth. The vertical field of view is 24°. Perspective is shared by the pawn, blocks and trajectory.
+- Each block uses a unit mesh cached by shape and theme. Vertex normals blend the three palette colours. A short projected footprint follows each block's height. Dispose this unique geometry and the per-block materials on eviction. Keep the shared meshes.
+- A lathed pawn and brass collar use Lambert shading. Ground contact uses a radial decal. The backdrop is a two-pixel-wide gradient. Both textures survive orientation changes.
+- Cap the render scale at 2 and the backing store at approximately 3.2 million pixels. Keep the overlay clean between effects. The simulation clock is capped at 50 ms per frame. Charge duration comes from input timestamps during play and from the simulation clock during deterministic tests.
 
 ## 4. Interface
 
-- **Typography**: Songti SC for the title and overlay words; Avenir Next / PingFang SC for UI and tabular numerals; fallbacks for Windows/Noto. No web fonts or external assets.
-- **Tokens**: paper `#F2EDE3`, ink `#1E1F22`, muted `#5F5A53`, hairline `rgba(30,31,34,.14)`, gold `#A47F45`, gold-deep `#7E5E2E`.
-- **Start (poster)**: `跳一跳` top-centre (`clamp(72px, 20vw, 150px)`), small `JUMP · JUMP`, 3D still life in an empty middle band, one ink pill `开始 →`, optional tiny `最佳 N`. Only top/bottom scrims; the middle is fully transparent and click-through. Landscape phones switch to a left-title / centre-scene / right-CTA editorial layout.
-- **HUD**: bare score top-left (`clamp(44px, 9.5vw, 58px)`, tabular); four 44px ghost icon buttons top-right at 58% ink — sound, fullscreen, optional trajectory assist (new, default off; `#btn-assist`), pause. The assist button turns gold-deep at full opacity when on (`aria-pressed=true`, no text node so the minimal copy is unchanged). Hairline circle only on hover/focus. Hidden in menu/gameover, dimmed (score ghost) under pause; full 4-icon row fits 320px, 844×390, 390×844 and 1440×900.
-- **Pause**: milk-glass veil (`blur(38px) saturate(.82)`), `暂停`, current score, ink `继续` pill, ghost `重新开始 · 返回首页`. No card, no hints.
-- **Game over**: same veil; reserved row for gold-deep `✦ 新纪录`, huge tabular score, tiny `最佳 N`, ink `再来一局` pill, ghost `返回首页`. No stats, no eyebrows, no key hints.
-- **Accessibility**: AA contrast for all small text (muted hardened to `#5F5A53`), 44px targets, focus-visible rings (gold hairline on the ink pill), safe-area padding, `prefers-reduced-motion`, semantic buttons/labels; no text is conveyed only by color (assist on/off also uses `aria-pressed` + icon colour; on-target vs miss reticle differs by shape: solid ring+dot vs dashed ring+cross, not colour alone).
-- **Keyboard**: `Space` charge/release, `Space`/`Enter` start, `P` pause, `Esc` resume, `R` restart (pause/gameover), `M` mute, `F` fullscreen. `Tab` + `Space`/`Enter` toggles the 4th HUD button (assist); there is intentionally no dedicated assist shortcut and no on-screen hint. Shortcuts are intentionally not printed on screen.
+The HUD holds score, sound, fullscreen, assist and pause. Controls use 44 CSS pixel targets. The start screen stays clear between the title and the primary button.
 
 ### 4.1 Touch surface: long-press selection lock (v7)
 
@@ -202,20 +153,13 @@ This is a true four-quadrant rule: `tip = +aim` for over, `tip = −aim` for sho
 - JS (`bindEvents`): document-level `selectstart` / `dragstart` / `contextmenu` call `preventDefault()` unless `isEditableTarget(e.target)` (input/textarea/select/contenteditable). The old canvas-only contextmenu handler is replaced by this general guard. On `dom.canvas`, non-passive `touchstart` & `touchmove` call `preventDefault()` (pointer events still fire; charging works). Button/input touch events are not blocked.
 - **Verification**: computed style (app/body/canvas/score = none, ID input = text), canvas `draggable=false`, board list `touch-action:pan-y`; synthetic `selectstart/contextmenu/dragstart` prevented on canvas/title and allowed on `#board-id`; synthetic `touchstart/touchmove` on canvas default-prevented, untouched on button/input; CDP real touch in a `hasTouch/isMobile` Chromium context held 700ms+ and moved while charging — `mode=charging`, no selection text/ranges, no focus stolen, no `pointercancel`, release lands normally. Headless cannot show the native blue selection menu; real iPhone/Android check remains recommended.
 
-### 4.2 Optional trajectory assist (default off) (v7)
+### 4.2 Trajectory assist
 
-**Why.** Without a preview the only feedback for charge power is release; the camera compression (4.3) made far estimates especially hard. A parabola is the honest visual of the actual jump, so it is offered as an opt-in aid rather than changing difficulty.
+The eye cycles through automatic, full and off. A small star distinguishes automatic and a slash marks off. Persist the value in `jumpjump.assist.v1`. Legacy `1` means full and `0` means off. A missing key selects automatic.
 
-**Toggle/UI.** `#btn-assist` fourth HUD icon (dotted arc + landing ring SVG, 44×44, no text node); `aria-pressed`, `aria-label` = `开启辅助抛物线` / `关闭辅助抛物线`, `title` = `辅助抛物线：关/开`, `data-assist`. Default false (`readAssist()`: `localStorage.jumpjump.assist.v1`, `'1'` on). `toggleAssist()` flips/persists and plays the existing quiet UI tick. No keyboard shortcut; `Tab` + native button activation works. HUD hidden in menu/gameover and actions hidden under pause, so it is visible from the first run onward; setting persists. `checkDom` verifies label/pressed/data on every state; minimal copy and `expectedCopy` are unchanged.
+Automatic requires at least 180 game pixels from the actual foot to the target centre and a hold of at least 340 ms. The shortest qualifying centre hit takes 596.4 ms. Full assists all jumps after the 110 ms short-hop threshold.
 
-**State & payload.** `getAssistState()`: `{enabled, visible, preview}`. `visible` iff `enabled && state.mode === 'charging' && holdMs >= SHORT_TAP_MS && preview`. Hidden for short hop, release/jumping, falling, gameover, paused, menu, board. `computeJumpPreview(power, holdMs)` (pure, no state change) uses the same start (`player.x/y`), aim (`target − player`, normalized), distance (`JUMP_MIN + power*JUMP_RANGE`), arc (`52 + 66*power + max(0,endTop−startTop)/AIR_SCALE*0.10`) and height interpolation (`lerp(startTop,endTop,p) + arc*AIR_SCALE*4p(1−p)`) as `startJump`/`getPlayerPose`, sampled 17 times p=0..1. `onTarget` uses the extracted `isOnTargetPoint(x,y,target)`, now shared with `resolveJump` (box metric ≤1.0, cylinder ≤0.98). Payload `assist` exposes `enabled, visible, shortHop, power, holdMs, onTarget, distance, arc, endWorld, end (screen), pointCount, points[{x,y,footY}]` for deterministic assertions.
-
-**Drawing (`scene3d.js::_drawAssist`, inside `_drawOverlay` before particles/floats).**
-- Only called when `frame.assist` (non-null while visible). 17 projected points; skip the first two (would sit on the porcelain pawn like painted dots). Dots: radius `(2.15 − 0.95p) × viewScale` (viewScale 0.85–1.25), warm-paper halo (`rgba(247,243,235,.92)`, +1.5px radius) under old-gold/ink core; core colour `#7E5E2E` on-target / `#B05B4B` on predicted miss; alpha 0.94→0.72; round caps. No neon/glow/pulse/text/sfx; `prefers-reduced-motion` unaffected (static functional indicator).
-- Reticle at the exact predicted foot point: 8.6px ring (`viewScale`). On-target: solid ring, centre dot. Miss: dashed ring, small × cross. Both have a thick paper halo for legibility on cream/sky/coral and the dark music box. Drawn under float text/particles and under DOM HUD; not at all when off.
-- Frames: arc/reticle lie in the 2D overlay canvas, so no text/DOM/copy changes; screenshots at 2× check on-target (blue/white/cream), dark music box (gold ring reads via halo), miss (coral dashed ×), 4 viewports; all arc points & reticle inside viewport.
-- **Math parity test**: at the initial target, charge to ~399ms where `onTarget=true`, capture preview `endWorld`, release; actual `player.worldX/Y` equals predicted within ≤0.25 world px, score +2 perfect; midpoint above chord confirms curve; `onTarget` true at target, false at overcharge; `pointCount=17`.
-- **Camera coupling**: while `frame.assist` exists, all arc sample points + end are added to `_makePoints`, so an overcharge cannot push the reticle/arc off-screen. This only affects charging when the option is ON; regular idle/jump/fall/gameover/menu framing is untouched.
+Preview and release use `computeJumpPreview`. The 17 samples use the same altitude curve as flight. The ring projects 40 points on a horizontal circle at the predicted foot height. A teal solid ring with a diamond indicates a hit. A dashed red ring with a cross indicates a miss.
 
 ### 4.3 Camera distance calibration — camera only, no timing/jump changes (v7)
 
@@ -297,13 +241,12 @@ Sound is verified numerically (offline renders, peak/RMS, no clipping, mute zero
 
 ## 7. Verification
 
-- **Deterministic autopilot** (`tests/autopilot.mjs`, Playwright + local Chromium): **17 scenarios** — main flow, 28-jump perfect chain (bands, small blocks, difficulty cap, height variation), pause/auto-pause, game-over rules/persistence, keyboard & pointer state machine, HUD/mute/fullscreen/audio, touch DPR2, resize, **five landing zones + edge tolerance (just inside rim counts / just outside falls)**, **fall-interaction (four topple quadrants, lean/top/flat short rests, floor contact, block-clearance metrics, camera framing)**, **touch-assist (long-press selection guards, 700ms CDP touch charge, assist default off/toggle/persist/arc/parity/music-block/miss reticle)**, **camera-distance (far/near screen gaps, hold-per-px ratio, camera distance, framing; v6 baseline comparison)**, **assist-layouts (4 viewports, four-icon HUD, arc/reticle inside viewport, copy exact)**, **leaderboard (mock API: menu/gameover trophy entry, read-only menu grid, loading/empty/error, ID validation, submit, rank, own highlight, keep-best, lost-update retry, keyboard isolation)**, **leaderboard-network (503 list error+retry, failed submit+retry)**, **leaderboard-layouts (4 viewports: board menu + submit form fit, 44px targets, overlap, contrast)**, and four responsive layouts. It checks state, DOM, geometry, contrast, WebGL canvas output, and captures full-page screenshots.
+- **Deterministic autopilot** (`tests/autopilot.mjs`, Playwright + local Chromium): **20 scenarios** — main flow, 28-jump perfect chain (bands, small blocks, difficulty cap, height variation), pause/auto-pause, game-over rules/persistence, keyboard & pointer state machine, HUD/mute/fullscreen/audio, touch DPR2, resize, **five landing zones + edge tolerance (just inside rim counts / just outside falls)**, **fall-interaction (four topple quadrants, lean/top/flat short rests, floor contact, block-clearance metrics, camera framing)**, **touch-assist (long-press selection guards, 700ms CDP touch charge, assist default auto/cycle/persist/arc/parity/music-block/miss reticle)**, **camera-distance (far/near screen gaps, hold-per-px ratio, camera distance, framing; v6 baseline comparison)**, **assist-layouts (4 viewports, four-icon HUD, arc/reticle inside viewport, copy exact)**, **leaderboard (mock API: menu/gameover trophy entry, read-only menu grid, loading/empty/error, ID validation, submit, rank, own highlight, keep-best, lost-update retry, keyboard isolation)**, **leaderboard-network (503 list error+retry, failed submit+retry)**, **leaderboard-layouts (4 viewports: board menu + submit form fit, 44px targets, overlap, contrast)**, and four responsive layouts. It checks state, DOM, geometry, contrast, WebGL canvas output, and captures full-page screenshots.
 - **Test hooks**:
-  - `window.render_game_to_text()` — JSON string with mode, score/best/combo/stats, 3D-projected screen coordinates for pawn/current/target, target band/distance/distanceFromPlayer/small/difficulty/topY, current topY, pawn `footY/worldX/worldY/headWorldX/headWorldY/headY/fallKind/fallRest/fallTilt/fallTipX/fallTipY`, hold windows (`min`, `ideal`, `perfectMin`, `perfectMax`, `max`), charge, overlays (start/pause/over/**board**), **board** (`open/source/loading/error/submitting/submitted/entries/total/formVisible/inputValue/inputDisabled/status/statusTone/stateText/joinLabel/joinAria`), **assist** (`enabled/visible/shortHop/power/holdMs/onTarget/distance/arc/endWorld/end/pointCount/points`), rules. `fallTipX/Y` is the ground tip direction (`+aim` over / `−aim` short), `fallRest` ∈ `flat|lean|top`, and head world coords let tests verify direction and body clearance independently.
+  - `window.render_game_to_text()` — JSON string with mode, score/best/combo/stats, 3D-projected screen coordinates for pawn/current/target, target band/distance/distanceFromPlayer/small/difficulty/topY, current topY, pawn `footY/worldX/worldY/headWorldX/headWorldY/headY/fallKind/fallRest/fallTilt/fallTipX/fallTipY`, hold windows (`min`, `ideal`, `perfectMin`, `perfectMax`, `max`), charge, overlays (start/pause/over/**board**), **board** (`open/source/loading/error/submitting/submitted/entries/total/formVisible/inputValue/inputDisabled/status/statusTone/stateText/joinLabel/joinAria`), **assist** (`mode/enabled/visible/shortHop/power/holdMs/onTarget/distance/arc/endWorld/end/pointCount/points`), rules. `fallTipX/Y` is the ground tip direction (`+aim` over / `−aim` short), `fallRest` ∈ `flat|lean|top`, and head world coords let tests verify direction and body clearance independently.
   - `window.advanceTime(ms)` — deterministic 60 Hz stepping; rAF only paints in manual mode. Charge durations, jump arcs, camera ease and effects advance on the game clock, so a hold is frame-exact.
 - **Input guards**: 300 ms real-time pointer guard after start/retry (a double-click cannot leak a charge); 300 ms game-time grace before retry/Space/R after game-over.
-- Run `npm test` from the repository root with the server on `http://127.0.0.1:4173`; screenshots and state dumps are written to `output/qa/`. See README for the latest verified counts.
-- **Current verified totals:** see README (autopilot **2810/2810**, 17 scenarios; 104 screenshots, 60 state JSONs, 158 contrast samples / 0 AA; plus 4/4 skill-client bursts in the local QA run). The public repo's `npm test` runs the deterministic autopilot only.
+- Run `npm test` from the repository root with the server on `http://127.0.0.1:4173`; screenshots and state dumps are written to `output/qa/`.
 - **Not covered**: Safari/iOS/Firefox, real mobile GPUs, human audio review, low-end performance benchmarks.
 
 ---

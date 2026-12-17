@@ -3,3 +3,6 @@ output/
 scratch/
 .DS_Store
 *.log
+
+# Local development notes may contain private chat text.
+/progress.md
