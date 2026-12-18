@@ -6,3 +6,5 @@ scratch/
 
 # Local development notes may contain private chat text.
 /progress.md
+
+.wrangler/

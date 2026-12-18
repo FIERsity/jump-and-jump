@@ -1127,6 +1127,28 @@ svg { display: block; }
 
 .board-foot .btn { min-height: 44px; }
 
+#app:not([data-mode="menu"]) #restore-link { display: none; }
+#restore-link { text-decoration: underline; text-underline-offset: 4px; text-decoration-color: var(--gold); }
+.restore-page { display: grid; place-items: center; text-align: center; padding: 24px; }
+.restore-page a { display: inline-block; margin-top: 24px; padding: 12px; color: var(--ink); }
+#restore-status:not(:empty) {
+  position: fixed;
+  z-index: 22;
+  top: calc(env(safe-area-inset-top, 0px) + 12px);
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 90vw;
+  padding: 8px 14px;
+  border-radius: 18px;
+  background: var(--ink);
+  color: var(--paper-lift);
+  text-align: center;
+  font-size: 12px;
+  pointer-events: none;
+}
+#app:not([data-mode="menu"]) + #restore-status { display: none; }
+
 #board-retry {
   color: var(--ink);
   text-decoration: underline;

@@ -4,6 +4,8 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>跳一跳</title>
+  <link rel="canonical" href="https://jump.red-pandas.com/">
+  <script src="js/domain.js"></script>
   <meta name="description" content="跳一跳 — 长按蓄力，松开起跳。白瓷棋子与几何色块组成的极简跳跃游戏。">
   <meta name="theme-color" content="#f6f0e7">
   <meta name="color-scheme" content="light">
@@ -171,11 +173,14 @@
         </form>
         <div class="board-foot">
           <button id="btn-board-back" class="btn btn--ghost" type="button">返回</button>
+          <a id="restore-link" class="btn btn--ghost" href="/restore" hidden>恢复旧记录</a>
           <button id="board-retry" class="btn btn--ghost" type="button" hidden>重试</button>
         </div>
       </div>
     </section>
   </div>
+
+  <p id="restore-status" role="status"></p>
 
   <script src="vendor/three.bundle.js" defer></script>
   <script src="js/models.js" defer></script>

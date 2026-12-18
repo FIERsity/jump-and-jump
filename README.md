@@ -10,7 +10,7 @@
 
 ## 立即开玩
 
-- **在线试玩：** <https://fiersity.github.io/jump-and-jump/>
+- **在线试玩** [jump.red-pandas.com](https://jump.red-pandas.com/)
 - 点开始页右下角的[游戏屋](https://play.red-pandas.com/)可以挑选其他游戏，手机横屏时入口在右上角。
 - **本地运行：**
 
@@ -23,6 +23,14 @@ npm start            # 等价于 node server.mjs → http://127.0.0.1:4173
 也可以直接打开 `index.html`（经典脚本 + 本地 Three.js 包，无构建步骤；需支持 WebGL2 的现代浏览器）。`npm start` 不需要先 `npm install`；`npm install` 只用于测试和重新打包 Three.js。
 
 ---
+
+## 找回原网址的记录
+
+用以前玩过的浏览器和同一用户配置打开[原网址](https://fiersity.github.io/jump-and-jump/)，即可带着记录前往新站。也可以从新站开始页的「排行榜」点击「恢复旧记录」。
+
+最高分取新旧两站中的较高值。静音、跳跃辅助和上次成功上榜时填写的 ID 只补齐新站尚未保存的项目。排行榜沿用原榜单，恢复过程不会提交分数。原站数据保留在浏览器中。更换设备、清除站点数据或禁用网站存储后，原记录可能无法读取。
+
+旧站作为迁移入口继续使用 GitHub Pages。新站从 Cloudflare Workers 静态资源发布，运行 `npm run build:site` 可生成发布目录，使用已配置的 Wrangler 执行 `wrangler deploy` 会自动构建。运行 `npm run test:restore` 可用隔离的浏览器测试数据检查两站间的迁移。更新迁移逻辑时请同时更新两站，保留原站地址和 `restore.html`，让浏览器能在原站读取本地记录。
 
 ## 辅助与手感
 

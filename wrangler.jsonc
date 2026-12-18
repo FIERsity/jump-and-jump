@@ -1,0 +1,9 @@
+{
+  "name": "jump-and-jump",
+  "compatibility_date": "2026-08-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{"pattern": "jump.red-pandas.com", "custom_domain": true}],
+  "build": {"command": "node scripts/build-site.mjs"},
+  "assets": {"directory": "./output/site"}
+}
