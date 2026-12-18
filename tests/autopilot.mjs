@@ -485,6 +485,7 @@ const RECT_SELECTORS = [
   "#btn-retry",
   "#btn-home",
   "#btn-board-open",
+  "#arcade-link",
   "#btn-board-join",
   "#screen-board",
   ".board-inner",
@@ -957,6 +958,7 @@ async function scenarioMainFlow() {
   const cStart = await contrastShot(ctx, page, "mobile-390x844", "menu", "01-start-mobile.png", CONTRAST.menu, g);
   eq("start: mode", s.mode, "menu");
   eq("start: renderer is webgl", s.renderer, "webgl");
+  eq("start: game library link", await page.locator("#arcade-link").getAttribute("href"), "https://play.red-pandas.com/");
   check("start: #screen-start .is-open + aria-hidden=false", s.overlays.start === true && d.overlays.start.includes("is-open") && d.aria.start === "false");
   check("start: pause/over overlays closed", !s.overlays.pause && !s.overlays.over && d.aria.pause === "true" && d.aria.over === "true");
   check("start: WebGL live + preserveDrawingBuffer", d.webgl.ok && d.webgl.preserve === true && /WebGL|ANGLE|SwiftShader/i.test(String(d.webgl.renderer || "")), d.webgl);
@@ -3765,6 +3767,11 @@ async function scenarioLayout(name, vp) {
   check(`${name}: poster: middle of start screen is clear (elementFromPoint centre = canvas)`, d.centerHit === "game", d.centerHit);
   check(`${name}: poster: start screen click-through except CTA`, d.startPointer.screen === "none" && d.startPointer.btn === "auto" && d.startPointer.title === "none", d.startPointer);
   check(`${name}: poster: start screen fits without scroll`, g.screenScroll.start.sh <= g.screenScroll.start.ch + 2, g.screenScroll.start);
+  const arcade = g["#arcade-link"];
+  const arcadeClear = [title, cap, cta, best, g["#btn-board-open"]].every(el => !rectOverlap(arcade, el));
+  check(`${name}: game library link is reachable and clear of other controls`,
+    visibleKey(g, "#arcade-link") && withinViewport(arcade, W, H, 1) && arcade.w >= 44 && arcade.h >= 44 && arcadeClear,
+    { arcade, cta, best });
   check(`${name}: poster: #btn-start height >= 44`, cta.h >= 44, cta);
   check(`${name}: start: no clipped text/buttons`, g.clipped.length === 0, g.clipped);
   const infoStart = await canvasInfo(page);

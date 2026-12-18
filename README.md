@@ -11,6 +11,7 @@
 ## 立即开玩
 
 - **在线试玩：** <https://fiersity.github.io/jump-and-jump/>
+- 点开始页右下角的[游戏屋](https://play.red-pandas.com/)可以挑选其他游戏，手机横屏时入口在右上角。
 - **本地运行：**
 
 ```bash
